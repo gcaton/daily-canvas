@@ -14,3 +14,15 @@ review:
     make pack
     test -d venv || python3 -m virtualenv venv || python3 -m venv venv
     . venv/bin/activate && pip install -U shexli && shexli {{uuid}}.shell-extension.zip
+
+# Prepare a release artifact: clean tree check, recompile schemas, pack, and run shexli.
+release: review
+    @test -z "$(git status --porcelain)" || (echo "ERROR: working tree has uncommitted changes" >&2; exit 1)
+    @echo
+    @echo "Artifact: {{uuid}}.shell-extension.zip"
+    @unzip -l {{uuid}}.shell-extension.zip
+    @echo
+    @echo "Version: $$(python3 -c 'import json; print(json.load(open(\"metadata.json\"))[\"version\"])')"
+    @echo "Shell:   $$(python3 -c 'import json; print(json.load(open(\"metadata.json\"))[\"shell-version\"])')"
+    @echo
+    @echo "Next: upload {{uuid}}.shell-extension.zip to https://extensions.gnome.org/upload/"
