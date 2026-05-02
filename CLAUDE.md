@@ -6,6 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 GNOME Shell extension (UUID `bing-wallpaper@gcaton.local`, targets `shell-version` 50) that fetches the Bing image-of-the-day and sets it as the desktop wallpaper. Pure GJS — no Node, no bundler, no test framework.
 
+## Commit conventions
+
+This repo uses [Conventional Commits](https://www.conventionalcommits.org/). Commit subjects must be of the form `<type>(<optional scope>): <subject>`. Common types: `feat`, `fix`, `docs`, `refactor`, `chore`, `style`, `perf`, `test`, `build`, `ci`. Examples:
+
+- `feat(prefs): add accent-color toggle`
+- `fix(thumbs): correct 4:3 render aspect`
+- `docs: add README`
+
 ## Common commands
 
 All workflows go through the `Makefile`; `justfile` only wraps the install+toggle cycle.
