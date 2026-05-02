@@ -1,6 +1,6 @@
-# Daily Wallpaper from Bing
+# Bing Backdrop
 
-A GNOME Shell extension that fetches the Bing image of the day for your locale and sets it as your desktop wallpaper. Recent images are kept in a local archive so you can switch between them.
+A GNOME Shell extension that fetches the Bing image of the day for your locale and sets it as your desktop wallpaper. Recent images are kept in a local archive so you can switch between them, and the GNOME accent colour can be matched to the dominant hue of the current image.
 
 - **UUID:** `bing-wallpaper@gcaton.local`
 - **Shell version:** 50
