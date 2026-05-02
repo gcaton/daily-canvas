@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: 2026 Greg Caton
 
+// Shell-process entry point. Runs in the same JS context as gnome-shell, so
+// every async resource registered in enable() (timers, Soup session,
+// Cancellable, panel indicator) MUST be torn down in disable() — leaks here
+// keep code running after the extension is disabled and get the extension
+// flagged in review. State that needs to outlive a session is persisted via
+// GSettings; nothing else crosses the boundary to prefs.js.
+
 import Clutter from 'gi://Clutter';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
@@ -24,11 +31,15 @@ const RESOLUTION_SUFFIXES = {
     '1280x720': '_1280x720.jpg',
     '1024x768': '_1024x768.jpg',
 };
+// Bing serves these thumbnails at 4:3 (320x240). Render dimensions must keep
+// the same aspect or thumbnails appear stretched.
 const THUMB_SUFFIX = '_320x240.jpg';
 const THUMB_WIDTH = 160;
 const THUMB_HEIGHT = 120;
 const ARCHIVE_COLUMNS = 4;
 const ARCHIVE_GRID_SPACING = 6;
+// Title/copyright labels are pinned to the archive-grid width so a long title
+// doesn't push the menu wider than the thumbnail strip below it.
 const INFO_MAX_WIDTH = ARCHIVE_COLUMNS * THUMB_WIDTH + (ARCHIVE_COLUMNS - 1) * ARCHIVE_GRID_SPACING;
 const CHECK_INTERVAL_SECONDS = 60 * 60;
 const FIRST_REFRESH_DELAY_SECONDS = 5;
@@ -46,12 +57,14 @@ const ACCENTS = [
     {name: 'purple', hue: 280},
     {name: 'pink', hue: 330},
 ];
+// 96x96 is enough samples (~9k pixels) to be stable while keeping the
+// per-pixel JS loop under a few ms. GdkPixbuf does the downscale in C.
 const ACCENT_SAMPLE_SIZE = 96;
 
 // Vote per-pixel for the closest named accent, weighted by saturation, after
 // discarding pixels that would dominate the histogram without being
-// representative — pure black/white skies, neutral greys, washed-out
-// pastels. If too few "colourful" pixels remain the image is effectively
+// representative — pure black/white skies, neutral greys, and washed-out
+// pastels. If too few "colourful" pixels remain, the image is effectively
 // monochrome and we return `slate`.
 function _pickAccent(path) {
     let pixbuf;
@@ -83,6 +96,8 @@ function _pickAccent(path) {
             const d = max - min;
             totalSamples++;
 
+            // Drop near-black/near-white (clouds, shadows) and near-grey
+            // pixels — their hue is ill-defined and noisy.
             if (l < 0.12 || l > 0.92) continue;
             if (d < 0.12) continue;
             const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
@@ -110,6 +125,8 @@ function _pickAccent(path) {
         }
     }
 
+    // <4% colourful pixels means the image is effectively monochrome — any
+    // accent we picked from such a small sample would be noise.
     if (totalSamples === 0 || saturatedSamples / totalSamples < 0.04)
         return 'slate';
 
@@ -292,6 +309,9 @@ export default class BingWallpaperExtension extends Extension {
         });
     }
 
+    // Order matters: cancel the Cancellable so any pending Soup callback
+    // bails out, then abort() the session to stop new requests, then drop
+    // the indicator. Failing to do all four leaks shell-side state.
     disable() {
         if (this._initialTimeoutId) {
             GLib.source_remove(this._initialTimeoutId);
@@ -371,6 +391,10 @@ export default class BingWallpaperExtension extends Extension {
         return GLib.build_filenamev([GLib.get_user_data_dir(), 'backgrounds', 'bing-wallpaper']);
     }
 
+    // `force` skips the "already-have-today's-image" short-circuit. Used by
+    // the menu's "Refresh now" item and after un-pinning. The _busy flag
+    // serializes with _applyArchiveEntry so two concurrent runs can't
+    // race on Soup writes or wallpaper application.
     async refresh(force) {
         if (this._busy)
             return;
@@ -412,6 +436,8 @@ export default class BingWallpaperExtension extends Extension {
                 });
             }
 
+            // Download missing thumbs in parallel. allSettled (not all) so a
+            // single bad URL doesn't kill the rest of the archive.
             await Promise.allSettled(cache.map(entry => {
                 if (GLib.file_test(entry.thumbPath, GLib.FileTest.EXISTS))
                     return Promise.resolve();
@@ -506,6 +532,8 @@ export default class BingWallpaperExtension extends Extension {
         return meta.url?.startsWith('http') ? meta.url : `${BING_HOST}${meta.url}`;
     }
 
+    // Bing controls the URL we derive these names from, so sanitize before
+    // touching the filesystem — never trust upstream input as a path.
     _safeFilename(meta, url) {
         const date = meta.startdate || this._todayString();
         const tail = url.split('/').pop().split('?')[0];
@@ -513,6 +541,8 @@ export default class BingWallpaperExtension extends Extension {
         return `${date}_${sanitized}`;
     }
 
+    // Bing's HPImageArchive caps `n` at 8; values above that are silently
+    // truncated. Clamp to keep the request honest.
     _fetchMetadata(market, count) {
         const n = Math.max(1, Math.min(8, count | 0 || 1));
         const url = `${BING_API}&n=${n}&mkt=${encodeURIComponent(market)}`;
@@ -559,6 +589,9 @@ export default class BingWallpaperExtension extends Extension {
 
     _applyWallpaper(path) {
         const uri = Gio.File.new_for_path(path).get_uri();
+        // Construct a fresh Gio.Settings — `this._settings` points at this
+        // extension's own schema, not org.gnome.desktop.background. They're
+        // independent objects.
         const bg = new Gio.Settings({schema: 'org.gnome.desktop.background'});
         bg.set_string('picture-uri', uri);
         if (this._settings.get_boolean('set-dark-wallpaper'))
@@ -586,6 +619,8 @@ export default class BingWallpaperExtension extends Extension {
             if (!accent)
                 return;
             const iface = new Gio.Settings({schema: 'org.gnome.desktop.interface'});
+            // accent-color landed in GNOME 47. Guard so older shells that
+            // happen to load this extension don't throw on set_string.
             const keys = iface.list_keys();
             if (!keys.includes('accent-color')) {
                 log('[bing-wallpaper] accent-color key not present on this GNOME version, skipping');
