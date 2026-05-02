@@ -1,0 +1,40 @@
+UUID := bing-wallpaper@gcaton.local
+EXT_DIR := $(HOME)/.local/share/gnome-shell/extensions/$(UUID)
+SRC := metadata.json extension.js prefs.js
+SCHEMA := schemas/org.gnome.shell.extensions.bing-wallpaper.gschema.xml
+
+.PHONY: all schemas install reinstall uninstall enable disable logs pack
+
+all: schemas
+
+schemas: schemas/gschemas.compiled
+
+schemas/gschemas.compiled: $(SCHEMA)
+	glib-compile-schemas schemas/
+
+install: schemas
+	mkdir -p "$(EXT_DIR)/schemas" "$(EXT_DIR)/icons"
+	cp $(SRC) "$(EXT_DIR)/"
+	cp icons/*.svg "$(EXT_DIR)/icons/"
+	cp $(SCHEMA) "$(EXT_DIR)/schemas/"
+	cp schemas/gschemas.compiled "$(EXT_DIR)/schemas/"
+
+reinstall: uninstall install
+
+uninstall:
+	rm -rf "$(EXT_DIR)"
+
+enable:
+	gnome-extensions enable $(UUID)
+
+disable:
+	gnome-extensions disable $(UUID)
+
+logs:
+	journalctl -f -o cat /usr/bin/gnome-shell
+
+pack: schemas
+	gnome-extensions pack --force \
+		--extra-source=icons \
+		--schema=$(SCHEMA) \
+		.

@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="bing-wallpaper">
+    <enum id="org.gnome.shell.extensions.bing-wallpaper.resolution">
+        <value nick="UHD" value="0"/>
+        <value nick="1920x1200" value="1"/>
+        <value nick="1920x1080" value="2"/>
+        <value nick="1366x768" value="3"/>
+        <value nick="1280x720" value="4"/>
+        <value nick="1024x768" value="5"/>
+    </enum>
+
+    <schema id="org.gnome.shell.extensions.bing-wallpaper" path="/org/gnome/shell/extensions/bing-wallpaper/">
+        <key name="market" type="s">
+            <default>"auto"</default>
+            <summary>Bing market code</summary>
+            <description>Market code such as en-US, en-GB, ja-JP. "auto" derives the value from the system locale.</description>
+        </key>
+
+        <key name="resolution" enum="org.gnome.shell.extensions.bing-wallpaper.resolution">
+            <default>"UHD"</default>
+            <summary>Preferred image resolution</summary>
+        </key>
+
+        <key name="set-dark-wallpaper" type="b">
+            <default>true</default>
+            <summary>Also set the dark-mode wallpaper</summary>
+        </key>
+
+        <key name="set-lock-screen" type="b">
+            <default>false</default>
+            <summary>Also set the GDM lock screen wallpaper</summary>
+        </key>
+
+        <key name="download-folder" type="s">
+            <default>""</default>
+            <summary>Directory to store downloaded wallpapers</summary>
+            <description>Empty string means $XDG_DATA_HOME/backgrounds/bing-wallpaper.</description>
+        </key>
+
+        <key name="last-update-date" type="s">
+            <default>""</default>
+            <summary>YYYYMMDD of the last successful Bing fetch</summary>
+        </key>
+
+        <key name="last-image-path" type="s">
+            <default>""</default>
+            <summary>Local path of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-title" type="s">
+            <default>""</default>
+            <summary>Title of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-copyright" type="s">
+            <default>""</default>
+            <summary>Copyright string of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-copyright-link" type="s">
+            <default>""</default>
+            <summary>Bing copyright/info link for the most recent image</summary>
+        </key>
+
+        <key name="archive-days" type="i">
+            <default>7</default>
+            <range min="1" max="8"/>
+            <summary>Number of past days to show in the archive menu</summary>
+            <description>Bing exposes up to the last 8 images via HPImageArchive.</description>
+        </key>
+
+        <key name="archive-cache" type="s">
+            <default>"[]"</default>
+            <summary>Cached JSON array of recent Bing images</summary>
+        </key>
+
+        <key name="pinned" type="b">
+            <default>false</default>
+            <summary>Pin the current wallpaper</summary>
+            <description>When true, the periodic refresh will not change the wallpaper. Selecting an archive entry still applies it. Toggling off resumes daily updates and immediately applies today's image.</description>
+        </key>
+    </schema>
+</schemalist>
