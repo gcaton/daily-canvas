@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Greg Caton
 
 import Clutter from 'gi://Clutter';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -32,6 +33,96 @@ const INFO_MAX_WIDTH = ARCHIVE_COLUMNS * THUMB_WIDTH + (ARCHIVE_COLUMNS - 1) * A
 const CHECK_INTERVAL_SECONDS = 60 * 60;
 const FIRST_REFRESH_DELAY_SECONDS = 5;
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) GNOME-Shell BingWallpaper/1.0';
+
+// Reference hues for GNOME's named accents (no `slate` here — it's the
+// fallback for desaturated images, not a hue).
+const ACCENTS = [
+    {name: 'red', hue: 0},
+    {name: 'orange', hue: 25},
+    {name: 'yellow', hue: 55},
+    {name: 'green', hue: 130},
+    {name: 'teal', hue: 180},
+    {name: 'blue', hue: 215},
+    {name: 'purple', hue: 280},
+    {name: 'pink', hue: 330},
+];
+const ACCENT_SAMPLE_SIZE = 96;
+
+// Vote per-pixel for the closest named accent, weighted by saturation, after
+// discarding pixels that would dominate the histogram without being
+// representative — pure black/white skies, neutral greys, washed-out
+// pastels. If too few "colourful" pixels remain the image is effectively
+// monochrome and we return `slate`.
+function _pickAccent(path) {
+    let pixbuf;
+    try {
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, ACCENT_SAMPLE_SIZE, ACCENT_SAMPLE_SIZE, true);
+    } catch (e) {
+        logError(e, '[bing-wallpaper] could not load image for accent extraction');
+        return null;
+    }
+    const pixels = pixbuf.get_pixels();
+    const stride = pixbuf.get_rowstride();
+    const w = pixbuf.get_width();
+    const h = pixbuf.get_height();
+    const channels = pixbuf.get_n_channels();
+
+    const buckets = new Array(ACCENTS.length).fill(0);
+    let saturatedSamples = 0;
+    let totalSamples = 0;
+
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const i = y * stride + x * channels;
+            const r = pixels[i] / 255;
+            const g = pixels[i + 1] / 255;
+            const b = pixels[i + 2] / 255;
+            const max = Math.max(r, g, b);
+            const min = Math.min(r, g, b);
+            const l = (max + min) / 2;
+            const d = max - min;
+            totalSamples++;
+
+            if (l < 0.12 || l > 0.92) continue;
+            if (d < 0.12) continue;
+            const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+            if (s < 0.22) continue;
+
+            let hue;
+            if (max === r) hue = ((g - b) / d) % 6;
+            else if (max === g) hue = (b - r) / d + 2;
+            else hue = (r - g) / d + 4;
+            hue *= 60;
+            if (hue < 0) hue += 360;
+
+            let bestIdx = 0;
+            let bestDist = Infinity;
+            for (let j = 0; j < ACCENTS.length; j++) {
+                let dist = Math.abs(hue - ACCENTS[j].hue);
+                if (dist > 180) dist = 360 - dist;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestIdx = j;
+                }
+            }
+            buckets[bestIdx] += s;
+            saturatedSamples++;
+        }
+    }
+
+    if (totalSamples === 0 || saturatedSamples / totalSamples < 0.04)
+        return 'slate';
+
+    let bestIdx = 0;
+    let bestVal = -1;
+    for (let i = 0; i < ACCENTS.length; i++) {
+        if (buckets[i] > bestVal) {
+            bestVal = buckets[i];
+            bestIdx = i;
+        }
+    }
+    return ACCENTS[bestIdx].name;
+}
 
 const Indicator = GObject.registerClass(
 class Indicator extends PanelMenu.Button {
@@ -483,6 +574,27 @@ export default class BingWallpaperExtension extends Extension {
             } catch (e) {
                 logError(e, '[bing-wallpaper] could not update lock screen');
             }
+        }
+
+        if (this._settings.get_boolean('set-accent-color'))
+            this._applyAccentColor(path);
+    }
+
+    _applyAccentColor(path) {
+        try {
+            const accent = _pickAccent(path);
+            if (!accent)
+                return;
+            const iface = new Gio.Settings({schema: 'org.gnome.desktop.interface'});
+            const keys = iface.list_keys();
+            if (!keys.includes('accent-color')) {
+                log('[bing-wallpaper] accent-color key not present on this GNOME version, skipping');
+                return;
+            }
+            iface.set_string('accent-color', accent);
+            log(`[bing-wallpaper] set accent-color to ${accent}`);
+        } catch (e) {
+            logError(e, '[bing-wallpaper] accent-color update failed');
         }
     }
 

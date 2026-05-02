@@ -31,6 +31,12 @@
             <summary>Also set the GDM lock screen wallpaper</summary>
         </key>
 
+        <key name="set-accent-color" type="b">
+            <default>false</default>
+            <summary>Match the GNOME accent colour to the wallpaper</summary>
+            <description>When enabled, picks the closest GNOME named accent (red, orange, yellow, green, teal, blue, purple, pink, slate) from the dominant hue of the current image and writes it to org.gnome.desktop.interface accent-color.</description>
+        </key>
+
         <key name="download-folder" type="s">
             <default>""</default>
             <summary>Directory to store downloaded wallpapers</summary>
