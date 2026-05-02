@@ -37,6 +37,11 @@
             <description>When enabled, picks the closest GNOME named accent (red, orange, yellow, green, teal, blue, purple, pink, slate) from the dominant hue of the current image and writes it to org.gnome.desktop.interface accent-color.</description>
         </key>
 
+        <key name="notify-on-new-image" type="b">
+            <default>false</default>
+            <summary>Show a notification when the wallpaper changes to a new daily image</summary>
+        </key>
+
         <key name="download-folder" type="s">
             <default>""</default>
             <summary>Directory to store downloaded wallpapers</summary>
@@ -84,6 +89,31 @@
             <default>false</default>
             <summary>Pin the current wallpaper</summary>
             <description>When true, the periodic refresh will not change the wallpaper. Selecting an archive entry still applies it. Toggling off resumes daily updates and immediately applies today's image.</description>
+        </key>
+
+        <key name="pinned-image-path" type="s">
+            <default>""</default>
+            <summary>Local path of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-title" type="s">
+            <default>""</default>
+            <summary>Title of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-copyright" type="s">
+            <default>""</default>
+            <summary>Copyright string of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-copyright-link" type="s">
+            <default>""</default>
+            <summary>Bing copyright/info link for the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-startdate" type="s">
+            <default>""</default>
+            <summary>YYYYMMDD startdate of the pinned image, if any</summary>
         </key>
     </schema>
 </schemalist>

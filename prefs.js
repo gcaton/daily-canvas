@@ -98,6 +98,13 @@ export default class BingWallpaperPreferences extends ExtensionPreferences {
         settings.bind('set-accent-color', accentRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         wallpaperGroup.add(accentRow);
 
+        const notifyRow = new Adw.SwitchRow({
+            title: _('Notify on new image'),
+            subtitle: _('Show a notification when the daily wallpaper changes.'),
+        });
+        settings.bind('notify-on-new-image', notifyRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        wallpaperGroup.add(notifyRow);
+
         const archiveRow = new Adw.SpinRow({
             title: _('Archive days'),
             subtitle: _('Number of past Bing images to keep available in the menu (max 8).'),

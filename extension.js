@@ -41,8 +41,18 @@ const ARCHIVE_GRID_SPACING = 6;
 // Title/copyright labels are pinned to the archive-grid width so a long title
 // doesn't push the menu wider than the thumbnail strip below it.
 const INFO_MAX_WIDTH = ARCHIVE_COLUMNS * THUMB_WIDTH + (ARCHIVE_COLUMNS - 1) * ARCHIVE_GRID_SPACING;
-const CHECK_INTERVAL_SECONDS = 60 * 60;
 const FIRST_REFRESH_DELAY_SECONDS = 5;
+// Bing rotates per market around local midnight; we sample a few times early
+// in the day so the new image lands soon after publish without polling all
+// day. Values are minutes-of-day (00:05, 03:00, 09:00 local).
+const REFRESH_TIME_OFFSETS_MINUTES = [5, 180, 540];
+// Floor on the scheduled delay — guards against same-second rescheduling if
+// the clock jumps or our target lands exactly now.
+const MIN_RESCHEDULE_SECONDS = 30;
+// Soft cap on the wallpaper download dir. A UHD Bing image is ~10MB so the
+// 8-entry archive sits around 80MB; 200MB leaves headroom for stray files
+// (user-added, pre-prune residuals) without letting the dir grow unbounded.
+const DISK_CACHE_BYTES = 200 * 1024 * 1024;
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) GNOME-Shell BingWallpaper/1.0';
 
 // Reference hues for GNOME's named accents (no `slate` here — it's the
@@ -184,6 +194,10 @@ class Indicator extends PanelMenu.Button {
         openImage.connect('activate', () => this._extension.openCurrentImage());
         this.menu.addMenuItem(openImage);
 
+        const saveCopy = new PopupMenu.PopupMenuItem(_('Save copy to Pictures'));
+        saveCopy.connect('activate', () => this._extension.saveCurrentImageToPictures());
+        this.menu.addMenuItem(saveCopy);
+
         const openInfo = new PopupMenu.PopupMenuItem(_('Open Bing info page'));
         openInfo.connect('activate', () => this._extension.openCopyrightLink());
         this.menu.addMenuItem(openInfo);
@@ -218,7 +232,7 @@ class Indicator extends PanelMenu.Button {
             this._pinSwitch.setToggleState(pinned);
     }
 
-    setArchive(entries, onActivate) {
+    setArchive(entries, onActivate, onActivateAndPin) {
         this._archiveSection.menu.removeAll();
         if (!entries?.length) {
             const empty = new PopupMenu.PopupMenuItem(_('No archive yet'), {reactive: false});
@@ -246,12 +260,18 @@ class Indicator extends PanelMenu.Button {
                 style: 'padding: 0; border-radius: 4px;',
                 x_expand: false,
                 can_focus: true,
+                // Listen for primary AND secondary clicks; primary applies,
+                // secondary applies + pins (decided in the clicked handler).
+                button_mask: St.ButtonMask.ONE | St.ButtonMask.THREE,
             });
-            const tooltip = entry.startdate
-                ? `${entry.startdate.slice(0, 4)}-${entry.startdate.slice(4, 6)}-${entry.startdate.slice(6, 8)} — ${entry.title || ''}`.trim()
-                : (entry.title || '');
-            if (tooltip)
-                button.set_accessible_name(tooltip);
+            const dateLabel = entry.startdate
+                ? `${entry.startdate.slice(0, 4)}-${entry.startdate.slice(4, 6)}-${entry.startdate.slice(6, 8)}`
+                : '';
+            const tooltipBase = `${dateLabel} — ${entry.title || ''}`.replace(/^ — | — $/g, '').trim();
+            const tooltip = tooltipBase
+                ? `${tooltipBase} (${_('right-click to pin')})`
+                : _('right-click to pin');
+            button.set_accessible_name(tooltip);
 
             const thumb = new St.Bin({
                 width: THUMB_WIDTH,
@@ -276,8 +296,14 @@ class Indicator extends PanelMenu.Button {
                 }));
             }
             button.set_child(thumb);
-            button.connect('clicked', () => {
-                onActivate(entry);
+            button.connect('clicked', (btn) => {
+                // get_button() returns the most recently pressed mouse
+                // button: 1 = primary, 3 = secondary. Anything other than
+                // secondary applies as before; secondary applies + pins.
+                if (btn.get_button() === Clutter.BUTTON_SECONDARY)
+                    onActivateAndPin(entry);
+                else
+                    onActivate(entry);
                 this.menu.close();
             });
             row.add_child(button);
@@ -303,10 +329,203 @@ export default class BingWallpaperExtension extends Extension {
             return GLib.SOURCE_REMOVE;
         });
 
-        this._tickTimeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, CHECK_INTERVAL_SECONDS, () => {
+        this._scheduleNextTick();
+        this._subscribeResumeSignal();
+    }
+
+    // Sweep download + thumbs dirs, removing files whose YYYYMMDD prefix is
+    // older than the oldest entry currently cached. We deliberately:
+    //   - skip files without a parseable YYYYMMDD_ prefix (likely user-added);
+    //   - keep last-image-path even if older than the cutoff, so a pinned
+    //     image isn't deleted out from under the live wallpaper;
+    //   - silently ignore enumeration / unlink failures — best-effort cleanup.
+    _pruneOldImages(dir, thumbDir, cache) {
+        const dates = cache.map(e => e.startdate).filter(s => /^\d{8}$/.test(s));
+        if (!dates.length)
+            return;
+        const cutoff = dates.reduce((a, b) => a < b ? a : b);
+        const liveImage = this._settings.get_string('last-image-path');
+
+        for (const target of [dir, thumbDir]) {
+            let dirHandle;
+            try {
+                dirHandle = Gio.File.new_for_path(target).enumerate_children(
+                    'standard::name,standard::type',
+                    Gio.FileQueryInfoFlags.NONE,
+                    null
+                );
+            } catch (_e) {
+                continue;
+            }
+            try {
+                let info;
+                while ((info = dirHandle.next_file(null)) !== null) {
+                    if (info.get_file_type() !== Gio.FileType.REGULAR)
+                        continue;
+                    const name = info.get_name();
+                    const m = name.match(/^(\d{8})_/);
+                    if (!m || m[1] >= cutoff)
+                        continue;
+                    const path = GLib.build_filenamev([target, name]);
+                    if (path === liveImage)
+                        continue;
+                    try {
+                        Gio.File.new_for_path(path).delete(null);
+                    } catch (_e) {
+                        // best-effort
+                    }
+                }
+            } finally {
+                dirHandle.close(null);
+            }
+        }
+    }
+
+    // Defense-in-depth on top of the date-window prune: enumerate files,
+    // sum sizes, and if we're over the cap evict oldest-mtime first until
+    // under. Skip live + pinned images so we never delete files referenced
+    // by gsettings. Thumbs dir is excluded — entries are tiny and capping
+    // them risks the archive grid showing placeholders.
+    _enforceDiskCap(dir) {
+        const liveImage = this._settings.get_string('last-image-path');
+        const pinnedImage = this._settings.get_string('pinned-image-path');
+        const protectedPaths = new Set([liveImage, pinnedImage].filter(p => p));
+
+        const files = [];
+        let total = 0;
+        let dirHandle;
+        try {
+            dirHandle = Gio.File.new_for_path(dir).enumerate_children(
+                'standard::name,standard::type,standard::size,time::modified',
+                Gio.FileQueryInfoFlags.NONE,
+                null
+            );
+        } catch (_e) {
+            return;
+        }
+        try {
+            let info;
+            while ((info = dirHandle.next_file(null)) !== null) {
+                if (info.get_file_type() !== Gio.FileType.REGULAR)
+                    continue;
+                const path = GLib.build_filenamev([dir, info.get_name()]);
+                const size = info.get_size();
+                const mtime = info.get_modification_date_time()?.to_unix() ?? 0;
+                total += size;
+                files.push({path, size, mtime});
+            }
+        } finally {
+            dirHandle.close(null);
+        }
+
+        if (total <= DISK_CACHE_BYTES)
+            return;
+
+        files.sort((a, b) => a.mtime - b.mtime);
+        for (const f of files) {
+            if (total <= DISK_CACHE_BYTES)
+                break;
+            if (protectedPaths.has(f.path))
+                continue;
+            try {
+                Gio.File.new_for_path(f.path).delete(null);
+                total -= f.size;
+            } catch (_e) {
+                // best-effort
+            }
+        }
+    }
+
+    _networkAvailable() {
+        try {
+            return Gio.NetworkMonitor.get_default().network_available;
+        } catch (_e) {
+            // If we can't query the monitor, assume online and let Soup
+            // surface real failures.
+            return true;
+        }
+    }
+
+    // One-shot: when the network flips available, fire a refresh and drop
+    // the listener. Idempotent — re-arming while already armed is a no-op.
+    _armNetworkRetry() {
+        if (this._networkSignalId)
+            return;
+        const monitor = Gio.NetworkMonitor.get_default();
+        this._networkMonitor = monitor;
+        this._networkSignalId = monitor.connect('network-changed', (_m, available) => {
+            if (!available)
+                return;
+            monitor.disconnect(this._networkSignalId);
+            this._networkSignalId = null;
+            this._networkMonitor = null;
             this.refresh(false);
-            return GLib.SOURCE_CONTINUE;
         });
+    }
+
+    // logind emits PrepareForSleep(true) just before suspend and (false) on
+    // wake. We only act on the wake edge: the previous tick's clock-based
+    // schedule may now be hours late, and the desktop's idea of "today" can
+    // have moved. Subscribe on the system bus; tear down in disable().
+    _subscribeResumeSignal() {
+        try {
+            this._loginProxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SYSTEM,
+                Gio.DBusProxyFlags.NONE,
+                null,
+                'org.freedesktop.login1',
+                '/org/freedesktop/login1',
+                'org.freedesktop.login1.Manager',
+                null
+            );
+            this._loginSignalId = this._loginProxy.connect('g-signal', (_proxy, _sender, signal, params) => {
+                if (signal !== 'PrepareForSleep')
+                    return;
+                const [aboutToSleep] = params.deep_unpack();
+                if (aboutToSleep)
+                    return;
+                // Cancel any pending timer so we don't double-fire if the
+                // wake landed right before a scheduled tick.
+                if (this._tickTimeoutId) {
+                    GLib.source_remove(this._tickTimeoutId);
+                    this._tickTimeoutId = null;
+                }
+                this.refresh(false);
+                this._scheduleNextTick();
+            });
+        } catch (e) {
+            logError(e, '[bing-wallpaper] could not subscribe to logind PrepareForSleep');
+        }
+    }
+
+    // Self-rescheduling: each fire computes the delay to the next target.
+    // GLib.timeout_add_seconds doesn't accept large delays gracefully on
+    // some shells, but the worst case here is ~24h so we're safely inside
+    // the 32-bit range.
+    _scheduleNextTick() {
+        const delay = this._secondsUntilNextRefresh();
+        this._tickTimeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._tickTimeoutId = null;
+            this.refresh(false);
+            this._scheduleNextTick();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _secondsUntilNextRefresh() {
+        const now = GLib.DateTime.new_now_local();
+        const nowMinutes = now.get_hour() * 60 + now.get_minute();
+        const nowSeconds = now.get_second();
+
+        for (const target of REFRESH_TIME_OFFSETS_MINUTES) {
+            const delta = (target - nowMinutes) * 60 - nowSeconds;
+            if (delta >= MIN_RESCHEDULE_SECONDS)
+                return delta;
+        }
+        // All today's targets passed — schedule first target tomorrow.
+        const firstTarget = REFRESH_TIME_OFFSETS_MINUTES[0];
+        const minutesUntilMidnight = 24 * 60 - nowMinutes;
+        return Math.max(MIN_RESCHEDULE_SECONDS, (minutesUntilMidnight + firstTarget) * 60 - nowSeconds);
     }
 
     // Order matters: cancel the Cancellable so any pending Soup callback
@@ -321,6 +540,20 @@ export default class BingWallpaperExtension extends Extension {
             GLib.source_remove(this._tickTimeoutId);
             this._tickTimeoutId = null;
         }
+        if (this._accentIdleId) {
+            GLib.source_remove(this._accentIdleId);
+            this._accentIdleId = null;
+        }
+        if (this._loginProxy && this._loginSignalId) {
+            this._loginProxy.disconnect(this._loginSignalId);
+            this._loginSignalId = null;
+        }
+        this._loginProxy = null;
+        if (this._networkMonitor && this._networkSignalId) {
+            this._networkMonitor.disconnect(this._networkSignalId);
+            this._networkSignalId = null;
+        }
+        this._networkMonitor = null;
         if (this._cancellable) {
             this._cancellable.cancel();
             this._cancellable = null;
@@ -336,29 +569,62 @@ export default class BingWallpaperExtension extends Extension {
 
     _restoreIndicatorState() {
         this._indicator.setPinned(this._settings.get_boolean('pinned'));
-        const date = this._settings.get_string('last-update-date');
-        this._indicator.setMetadata({
-            title: this._settings.get_string('last-image-title'),
-            copyright: this._settings.get_string('last-image-copyright'),
-            date: date ? this._formatDate(date) : '',
-        });
+        this._indicator.setMetadata(this._currentDisplayMetadata());
         try {
             const cached = JSON.parse(this._settings.get_string('archive-cache'));
-            this._indicator.setArchive(cached, entry => this._applyArchiveEntry(entry));
+            this._indicator.setArchive(
+                cached,
+                entry => this._applyArchiveEntry(entry),
+                entry => this._applyArchiveEntryAndPin(entry));
         } catch (_e) {
             // ignore malformed cache
         }
     }
 
+    // Toggle pin state. When pinning, snapshot the live image into the
+    // dedicated pinned-* keys so the indicator can show "Pinned: <title>"
+    // unambiguously and we have a stable record independent of the
+    // last-image-* keys (which the daily refresh will overwrite even while
+    // we're pinned, since it still updates the archive cache).
     setPinned(pinned) {
         this._settings.set_boolean('pinned', pinned);
-        this._indicator?.setMetadata({
+        if (pinned)
+            this._capturePinnedSnapshot();
+        else
+            this._clearPinnedSnapshot();
+        this._indicator?.setMetadata(this._currentDisplayMetadata());
+        if (!pinned)
+            this.refresh(true);
+    }
+
+    _capturePinnedSnapshot() {
+        this._settings.set_string('pinned-image-path', this._settings.get_string('last-image-path'));
+        this._settings.set_string('pinned-image-title', this._settings.get_string('last-image-title'));
+        this._settings.set_string('pinned-image-copyright', this._settings.get_string('last-image-copyright'));
+        this._settings.set_string('pinned-image-copyright-link', this._settings.get_string('last-image-copyright-link'));
+        this._settings.set_string('pinned-image-startdate', this._settings.get_string('last-update-date'));
+    }
+
+    _clearPinnedSnapshot() {
+        for (const k of ['pinned-image-path', 'pinned-image-title', 'pinned-image-copyright', 'pinned-image-copyright-link', 'pinned-image-startdate'])
+            this._settings.set_string(k, '');
+    }
+
+    // Single source of truth for what the indicator shows: when pinned, the
+    // pinned snapshot wins; otherwise the live last-image-* values.
+    _currentDisplayMetadata() {
+        if (this._settings.get_boolean('pinned')) {
+            return {
+                title: this._settings.get_string('pinned-image-title'),
+                copyright: this._settings.get_string('pinned-image-copyright'),
+                date: this._formatDate(this._settings.get_string('pinned-image-startdate')),
+            };
+        }
+        return {
             title: this._settings.get_string('last-image-title'),
             copyright: this._settings.get_string('last-image-copyright'),
             date: this._formatDate(this._settings.get_string('last-update-date')),
-        });
-        if (!pinned)
-            this.refresh(true);
+        };
     }
 
     _formatDate(yyyymmdd) {
@@ -398,6 +664,14 @@ export default class BingWallpaperExtension extends Extension {
     async refresh(force) {
         if (this._busy)
             return;
+        // Skip silently when offline; arm a one-shot listener to retry when
+        // connectivity returns. A user-initiated `force` refresh still tries
+        // — the user explicitly asked, and a clearer error is more useful
+        // than silent no-op in that case.
+        if (!force && !this._networkAvailable()) {
+            this._armNetworkRetry();
+            return;
+        }
         this._busy = true;
         this._indicator?.setBusy(true);
 
@@ -408,7 +682,7 @@ export default class BingWallpaperExtension extends Extension {
 
             const market = this._resolveMarket();
             const archiveDays = this._settings.get_int('archive-days');
-            const images = await this._fetchMetadata(market, archiveDays);
+            const images = await this._withRetry(() => this._fetchMetadata(market, archiveDays));
             if (!images.length)
                 return;
 
@@ -451,29 +725,35 @@ export default class BingWallpaperExtension extends Extension {
             const pinned = this._settings.get_boolean('pinned');
             const today_meta = cache[0];
             if (!pinned && (force || !haveCurrent)) {
+                const previousTitle = this._settings.get_string('last-image-title');
                 if (!GLib.file_test(today_meta.path, GLib.FileTest.EXISTS))
-                    await this._downloadImage(today_meta.url, today_meta.path);
+                    await this._withRetry(() => this._downloadImage(today_meta.url, today_meta.path));
                 this._applyWallpaper(today_meta.path);
                 this._settings.set_string('last-update-date', today_meta.startdate || today);
                 this._settings.set_string('last-image-path', today_meta.path);
                 this._settings.set_string('last-image-title', today_meta.title || '');
                 this._settings.set_string('last-image-copyright', today_meta.copyright || '');
                 this._settings.set_string('last-image-copyright-link', today_meta.copyrightlink || '');
+
+                // Notify only when we actually swapped to a different image
+                // (skips first run, where previousTitle is empty, and skips
+                // re-applying the same image after force-refresh).
+                if (this._settings.get_boolean('notify-on-new-image')
+                    && previousTitle
+                    && today_meta.title
+                    && today_meta.title !== previousTitle) {
+                    Main.notify(_('Bing Wallpaper'), today_meta.title);
+                }
             }
 
-            const display_meta = pinned
-                ? {
-                    title: this._settings.get_string('last-image-title') || today_meta.title,
-                    copyright: this._settings.get_string('last-image-copyright') || today_meta.copyright,
-                    date: this._formatDate(this._settings.get_string('last-update-date') || today_meta.startdate || today),
-                }
-                : {
-                    title: today_meta.title,
-                    copyright: today_meta.copyright,
-                    date: this._formatDate(today_meta.startdate || today),
-                };
-            this._indicator?.setMetadata(display_meta);
-            this._indicator?.setArchive(cache, entry => this._applyArchiveEntry(entry));
+            this._indicator?.setMetadata(this._currentDisplayMetadata());
+            this._indicator?.setArchive(
+                cache,
+                entry => this._applyArchiveEntry(entry),
+                entry => this._applyArchiveEntryAndPin(entry));
+
+            this._pruneOldImages(dir, thumbDir, cache);
+            this._enforceDiskCap(dir);
         } catch (e) {
             logError(e, '[bing-wallpaper] refresh failed');
             Main.notifyError(_('Bing Wallpaper'), e.message ?? String(e));
@@ -492,7 +772,7 @@ export default class BingWallpaperExtension extends Extension {
             if (!GLib.file_test(entry.path, GLib.FileTest.EXISTS)) {
                 const dir = GLib.path_get_dirname(entry.path);
                 GLib.mkdir_with_parents(dir, 0o755);
-                await this._downloadImage(entry.url, entry.path);
+                await this._withRetry(() => this._downloadImage(entry.url, entry.path));
             }
             this._applyWallpaper(entry.path);
             this._settings.set_string('last-image-path', entry.path);
@@ -511,6 +791,22 @@ export default class BingWallpaperExtension extends Extension {
             this._busy = false;
             this._indicator?.setBusy(false);
         }
+    }
+
+    // Apply the chosen archive entry and record it as the pinned image.
+    // We bypass setPinned()'s "snapshot the live image" path because the
+    // entry might be older than the live image — we want THIS entry pinned,
+    // identified by its own startdate/title.
+    async _applyArchiveEntryAndPin(entry) {
+        await this._applyArchiveEntry(entry);
+        this._settings.set_boolean('pinned', true);
+        this._settings.set_string('pinned-image-path', entry.path);
+        this._settings.set_string('pinned-image-title', entry.title || '');
+        this._settings.set_string('pinned-image-copyright', entry.copyright || '');
+        this._settings.set_string('pinned-image-copyright-link', entry.copyrightlink || '');
+        this._settings.set_string('pinned-image-startdate', entry.startdate || '');
+        this._indicator?.setPinned(true);
+        this._indicator?.setMetadata(this._currentDisplayMetadata());
     }
 
     _todayString() {
@@ -539,6 +835,61 @@ export default class BingWallpaperExtension extends Extension {
         const tail = url.split('/').pop().split('?')[0];
         const sanitized = tail.replace(/[^a-zA-Z0-9._-]+/g, '_');
         return `${date}_${sanitized}`;
+    }
+
+    // Run `fn` and retry once after a short delay on rejection. Wraps Soup
+    // calls that can fail on a Wi-Fi blip — without this, a single transient
+    // error fires Main.notifyError and the user waits until the next
+    // scheduled tick. Sleep honours _cancellable so disable() unblocks.
+    async _withRetry(fn, attempts = 2, delaySeconds = 30) {
+        let lastErr;
+        for (let i = 0; i < attempts; i++) {
+            if (this._cancellable?.is_cancelled())
+                throw new Error('cancelled');
+            try {
+                return await fn();
+            } catch (e) {
+                lastErr = e;
+                if (i === attempts - 1)
+                    break;
+                log(`[bing-wallpaper] transient fetch failure, retrying in ${delaySeconds}s: ${e.message}`);
+                try {
+                    await this._cancellableSleep(delaySeconds);
+                } catch (_e) {
+                    throw lastErr;
+                }
+            }
+        }
+        throw lastErr;
+    }
+
+    _cancellableSleep(seconds) {
+        return new Promise((resolve, reject) => {
+            let timeoutId = null;
+            let cancelHandlerId = null;
+            const cleanup = () => {
+                if (timeoutId) {
+                    GLib.source_remove(timeoutId);
+                    timeoutId = null;
+                }
+                if (cancelHandlerId && this._cancellable) {
+                    this._cancellable.disconnect(cancelHandlerId);
+                    cancelHandlerId = null;
+                }
+            };
+            timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
+                timeoutId = null;
+                cleanup();
+                resolve();
+                return GLib.SOURCE_REMOVE;
+            });
+            if (this._cancellable) {
+                cancelHandlerId = this._cancellable.connect('cancelled', () => {
+                    cleanup();
+                    reject(new Error('cancelled'));
+                });
+            }
+        });
     }
 
     // Bing's HPImageArchive caps `n` at 8; values above that are silently
@@ -610,7 +961,23 @@ export default class BingWallpaperExtension extends Extension {
         }
 
         if (this._settings.get_boolean('set-accent-color'))
+            this._scheduleAccentUpdate(path);
+    }
+
+    // GJS is single-threaded so we can't truly background the per-pixel
+    // accent extraction, but deferring via idle_add lets the shell paint
+    // the new wallpaper before we kick off the JPEG decode + sample loop.
+    // The id is tracked so disable() cancels a pending update.
+    _scheduleAccentUpdate(path) {
+        if (this._accentIdleId) {
+            GLib.source_remove(this._accentIdleId);
+            this._accentIdleId = null;
+        }
+        this._accentIdleId = GLib.idle_add(GLib.PRIORITY_LOW, () => {
+            this._accentIdleId = null;
             this._applyAccentColor(path);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _applyAccentColor(path) {
@@ -653,6 +1020,51 @@ export default class BingWallpaperExtension extends Extension {
             Gio.AppInfo.launch_default_for_uri(link, null);
         } catch (e) {
             logError(e, '[bing-wallpaper] could not open copyright link');
+        }
+    }
+
+    // Copy the live wallpaper file into the user's Pictures dir under a
+    // recognizable name. We never overwrite — if a file with the candidate
+    // name already exists we append " (N)" until we find a free slot.
+    saveCurrentImageToPictures() {
+        const src = this._settings.get_string('last-image-path');
+        if (!src || !GLib.file_test(src, GLib.FileTest.EXISTS)) {
+            Main.notify(_('Bing Wallpaper'), _('No image to save yet.'));
+            return;
+        }
+
+        const picturesDir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+            ?? GLib.build_filenamev([GLib.get_home_dir(), 'Pictures']);
+        try {
+            GLib.mkdir_with_parents(picturesDir, 0o755);
+        } catch (e) {
+            logError(e, '[bing-wallpaper] could not create Pictures directory');
+            Main.notifyError(_('Bing Wallpaper'), e.message ?? String(e));
+            return;
+        }
+
+        const date = this._settings.get_string('last-update-date') || this._todayString();
+        const title = this._settings.get_string('last-image-title') || 'image';
+        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'image';
+        const ext = (src.match(/\.[a-zA-Z0-9]+$/) || ['.jpg'])[0];
+
+        let candidate = GLib.build_filenamev([picturesDir, `bing-${date}-${slug}${ext}`]);
+        let n = 1;
+        while (GLib.file_test(candidate, GLib.FileTest.EXISTS)) {
+            candidate = GLib.build_filenamev([picturesDir, `bing-${date}-${slug} (${n})${ext}`]);
+            n++;
+        }
+
+        try {
+            Gio.File.new_for_path(src).copy(
+                Gio.File.new_for_path(candidate),
+                Gio.FileCopyFlags.NONE,
+                null, null
+            );
+            Main.notify(_('Bing Wallpaper'), _('Saved to %s').format(candidate));
+        } catch (e) {
+            logError(e, '[bing-wallpaper] could not save copy');
+            Main.notifyError(_('Bing Wallpaper'), e.message ?? String(e));
         }
     }
 }
