@@ -1,4 +1,4 @@
-uuid := "bing-wallpaper@gcaton.local"
+uuid := "bing-backdrop@gcaton.github.com"
 
 # Reinstall the extension and toggle it so the shell picks up changes (Wayland-friendly).
 update:

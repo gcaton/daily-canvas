@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-GNOME Shell extension (UUID `bing-wallpaper@gcaton.local`, targets `shell-version` 50) that fetches the Bing image-of-the-day and sets it as the desktop wallpaper. Pure GJS — no Node, no bundler, no test framework.
+GNOME Shell extension (UUID `bing-backdrop@gcaton.github.com`, targets `shell-version` 50) that fetches the Bing image-of-the-day and sets it as the desktop wallpaper. Pure GJS — no Node, no bundler, no test framework.
 
 ## Commit conventions
 

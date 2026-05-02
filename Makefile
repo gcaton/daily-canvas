@@ -1,4 +1,4 @@
-UUID := bing-wallpaper@gcaton.local
+UUID := bing-backdrop@gcaton.github.com
 EXT_DIR := $(HOME)/.local/share/gnome-shell/extensions/$(UUID)
 SRC := metadata.json extension.js prefs.js
 SCHEMA := schemas/org.gnome.shell.extensions.bing-wallpaper.gschema.xml
