@@ -8,3 +8,9 @@ update:
     glib-compile-schemas ~/.local/share/gnome-shell/extensions/{{uuid}}/schemas/
     gnome-extensions enable {{uuid}}
     gnome-extensions info {{uuid}} | grep -E "(Enabled|State)"
+
+# Run the GNOME extension reviewer (shexli) against a packed .shell-extension.zip in a local venv.
+review:
+    make pack
+    test -d venv || python3 -m virtualenv venv || python3 -m venv venv
+    . venv/bin/activate && pip install -U shexli && shexli {{uuid}}.shell-extension.zip
