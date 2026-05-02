@@ -28,6 +28,8 @@ All workflows go through the `Makefile`; `justfile` only wraps the install+toggl
 
 After editing `prefs.js`, the running shell does not need a restart — just close and reopen the prefs window. After editing `extension.js` or the schema, run `just update`.
 
+**Reload caveat:** on Wayland, `gnome-extensions disable && enable` does *not* reliably re-import the ESM module — gnome-shell can keep the cached class and only re-call `enable()`. If your edits to `extension.js` don't appear to take effect (logs still match old code, new code paths silent), you need to log out and back in (or restart gnome-shell on X11). Verify a change is loaded by changing a log message and watching `make logs`; if the old message still appears, the module is stale.
+
 ## Architecture
 
 Two GJS entry points loaded by GNOME Shell, plus a GSettings schema that is the single source of truth for configuration and persisted state.
