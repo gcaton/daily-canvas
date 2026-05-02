@@ -1,9 +1,10 @@
 {
     "uuid": "bing-wallpaper@gcaton.local",
     "name": "Daily Wallpaper from Bing",
-    "description": "Fetches the Bing image of the day for your locale (from www.bing.com) and sets it as the desktop wallpaper. Stores recent images in a local archive folder so you can switch between them. Network access required.",
+    "description": "Fetches the Bing image of the day for your locale (from www.bing.com) and sets it as your desktop wallpaper. Optional dark-mode and lock-screen sync, GNOME accent-colour matching, pinning, and a local archive of the last 1–8 days you can switch between from the panel menu. Network access required.",
     "shell-version": ["50"],
     "settings-schema": "org.gnome.shell.extensions.bing-wallpaper",
     "url": "https://github.com/gcaton/gbw",
+    "version": 1,
     "version-name": "1.0.0"
 }
