@@ -31,6 +31,16 @@ const MARKETS = [
 
 const RESOLUTIONS = ['UHD', '1920x1200', '1920x1080', '1366x768', '1280x720', '1024x768'];
 
+// Mirrors extension.js: Bing's HPImageArchive returns the literal "Info" for
+// every entry, so derive the real caption from copyright by stripping the
+// trailing "(© Photographer/Agency)" credit.
+function displayTitle(rawTitle, copyright) {
+    if (rawTitle && rawTitle !== 'Info')
+        return rawTitle;
+    const stripped = (copyright || '').replace(/\s*\([^()]*©[^()]*\)\s*$/, '').trim();
+    return stripped || rawTitle || '';
+}
+
 export default class BingWallpaperPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         const settings = this.getSettings();
@@ -124,17 +134,41 @@ export default class BingWallpaperPreferences extends ExtensionPreferences {
         const statusGroup = new Adw.PreferencesGroup({title: _('Status')});
         page.add(statusGroup);
 
-        const lastDate = new Adw.ActionRow({
-            title: _('Last update'),
-            subtitle: settings.get_string('last-update-date') || _('Never'),
-        });
+        const lastDate = new Adw.ActionRow({title: _('Last update')});
+        const refreshDate = () => lastDate.set_subtitle(this._formatDate(settings.get_string('last-update-date')) || _('Never'));
+        refreshDate();
+        const dateHandler = settings.connect('changed::last-update-date', refreshDate);
         statusGroup.add(lastDate);
 
-        const lastTitle = new Adw.ActionRow({
-            title: _('Current image'),
-            subtitle: settings.get_string('last-image-title') || _('—'),
-        });
+        const lastTitle = new Adw.ActionRow({title: _('Current image')});
+        const refreshTitle = () => {
+            const t = displayTitle(
+                settings.get_string('last-image-title'),
+                settings.get_string('last-image-copyright'));
+            lastTitle.set_subtitle(t || _('—'));
+        };
+        refreshTitle();
+        const titleHandler = settings.connect('changed::last-image-title', refreshTitle);
+        const copyrightHandler = settings.connect('changed::last-image-copyright', refreshTitle);
         statusGroup.add(lastTitle);
+
+        window.connect('close-request', () => {
+            settings.disconnect(dateHandler);
+            settings.disconnect(titleHandler);
+            settings.disconnect(copyrightHandler);
+        });
+    }
+
+    _formatDate(yyyymmdd) {
+        if (!yyyymmdd || yyyymmdd.length !== 8)
+            return yyyymmdd || '';
+        const y = parseInt(yyyymmdd.slice(0, 4), 10);
+        const m = parseInt(yyyymmdd.slice(4, 6), 10);
+        const d = parseInt(yyyymmdd.slice(6, 8), 10);
+        if (!y || !m || !d)
+            return yyyymmdd;
+        const date = new Date(y, m - 1, d);
+        return date.toLocaleDateString();
     }
 
     _indexOf(values, target) {

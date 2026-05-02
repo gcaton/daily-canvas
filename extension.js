@@ -13,6 +13,7 @@ import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
+import Pango from 'gi://Pango';
 import Soup from 'gi://Soup';
 import St from 'gi://St';
 
@@ -54,6 +55,17 @@ const MIN_RESCHEDULE_SECONDS = 30;
 // (user-added, pre-prune residuals) without letting the dir grow unbounded.
 const DISK_CACHE_BYTES = 200 * 1024 * 1024;
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) GNOME-Shell BingWallpaper/1.0';
+
+// Bing's HPImageArchive now returns the literal "Info" for every image's
+// `title` field; the real caption sits in `copyright`, followed by an
+// attribution in parentheses. Strip the trailing "(© Photographer/Agency)"
+// credit and use that as the display title.
+function _displayTitle(rawTitle, copyright) {
+    if (rawTitle && rawTitle !== 'Info')
+        return rawTitle;
+    const stripped = (copyright || '').replace(/\s*\([^()]*©[^()]*\)\s*$/, '').trim();
+    return stripped || rawTitle || '';
+}
 
 // Reference hues for GNOME's named accents (no `slate` here — it's the
 // fallback for desaturated images, not a hue).
@@ -164,15 +176,11 @@ class Indicator extends PanelMenu.Button {
         }));
 
         this._titleItem = new PopupMenu.PopupMenuItem(_('No wallpaper yet'), {reactive: false});
-        this._titleItem.label.set_x_expand(true);
-        this._titleItem.label.set_width(INFO_MAX_WIDTH);
-        this._titleItem.label.clutter_text.set_line_wrap(true);
+        this._configureWrappingLabel(this._titleItem.label);
         this.menu.addMenuItem(this._titleItem);
 
         this._copyrightItem = new PopupMenu.PopupMenuItem('', {reactive: false});
-        this._copyrightItem.label.set_x_expand(true);
-        this._copyrightItem.label.set_width(INFO_MAX_WIDTH);
-        this._copyrightItem.label.clutter_text.set_line_wrap(true);
+        this._configureWrappingLabel(this._copyrightItem.label);
         this._copyrightItem.label.add_style_class_name('dim-label');
         this.menu.addMenuItem(this._copyrightItem);
 
@@ -213,6 +221,15 @@ class Indicator extends PanelMenu.Button {
         const prefs = new PopupMenu.PopupMenuItem(_('Preferences'));
         prefs.connect('activate', () => this._extension.openPreferences());
         this.menu.addMenuItem(prefs);
+    }
+
+    _configureWrappingLabel(label) {
+        label.set_x_expand(true);
+        label.set_width(INFO_MAX_WIDTH);
+        const ct = label.clutter_text;
+        ct.set_line_wrap(true);
+        ct.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
+        ct.set_ellipsize(Pango.EllipsizeMode.NONE);
     }
 
     setBusy(busy) {
@@ -296,11 +313,12 @@ class Indicator extends PanelMenu.Button {
                 }));
             }
             button.set_child(thumb);
-            button.connect('clicked', (btn) => {
-                // get_button() returns the most recently pressed mouse
-                // button: 1 = primary, 3 = secondary. Anything other than
-                // secondary applies as before; secondary applies + pins.
-                if (btn.get_button() === Clutter.BUTTON_SECONDARY)
+            button.connect('clicked', (_btn, mouseButton) => {
+                // St.Button's `clicked` passes the mouse-button integer as
+                // its second arg (1 = primary, 3 = secondary). Anything
+                // other than secondary applies as before; secondary
+                // applies + pins.
+                if (mouseButton === Clutter.BUTTON_SECONDARY)
                     onActivateAndPin(entry);
                 else
                     onActivate(entry);
@@ -571,7 +589,8 @@ export default class BingWallpaperExtension extends Extension {
         this._indicator.setPinned(this._settings.get_boolean('pinned'));
         this._indicator.setMetadata(this._currentDisplayMetadata());
         try {
-            const cached = JSON.parse(this._settings.get_string('archive-cache'));
+            const cached = JSON.parse(this._settings.get_string('archive-cache'))
+                .map(e => ({...e, title: _displayTitle(e.title, e.copyright)}));
             this._indicator.setArchive(
                 cached,
                 entry => this._applyArchiveEntry(entry),
@@ -614,15 +633,17 @@ export default class BingWallpaperExtension extends Extension {
     // pinned snapshot wins; otherwise the live last-image-* values.
     _currentDisplayMetadata() {
         if (this._settings.get_boolean('pinned')) {
+            const copyright = this._settings.get_string('pinned-image-copyright');
             return {
-                title: this._settings.get_string('pinned-image-title'),
-                copyright: this._settings.get_string('pinned-image-copyright'),
+                title: _displayTitle(this._settings.get_string('pinned-image-title'), copyright),
+                copyright,
                 date: this._formatDate(this._settings.get_string('pinned-image-startdate')),
             };
         }
+        const copyright = this._settings.get_string('last-image-copyright');
         return {
-            title: this._settings.get_string('last-image-title'),
-            copyright: this._settings.get_string('last-image-copyright'),
+            title: _displayTitle(this._settings.get_string('last-image-title'), copyright),
+            copyright,
             date: this._formatDate(this._settings.get_string('last-update-date')),
         };
     }
@@ -700,7 +721,7 @@ export default class BingWallpaperExtension extends Extension {
                 const thumbPath = GLib.build_filenamev([thumbDir, this._safeFilename(img, thumbUrl)]);
                 cache.push({
                     startdate: img.startdate,
-                    title: img.title,
+                    title: _displayTitle(img.title, img.copyright),
                     copyright: img.copyright,
                     copyrightlink: img.copyrightlink,
                     url,
