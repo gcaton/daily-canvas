@@ -7,6 +7,11 @@
 // keep code running after the extension is disabled and get the extension
 // flagged in review. State that needs to outlive a session is persisted via
 // GSettings; nothing else crosses the boundary to prefs.js.
+//
+// This module is source-agnostic: it owns refresh scheduling, persistence,
+// and the panel UI. Per-provider code (Bing, APOD, Unsplash, Pexels,
+// Wikimedia) lives under sources/ and is invoked through a uniform
+// fetchAvailable() interface.
 
 import Clutter from 'gi://Clutter';
 import GdkPixbuf from 'gi://GdkPixbuf';
@@ -22,49 +27,44 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const BING_HOST = 'https://www.bing.com';
-const BING_API = `${BING_HOST}/HPImageArchive.aspx?format=js&idx=0`;
-const RESOLUTION_SUFFIXES = {
-    'UHD': '_UHD.jpg',
-    '1920x1200': '_1920x1200.jpg',
-    '1920x1080': '_1920x1080.jpg',
-    '1366x768': '_1366x768.jpg',
-    '1280x720': '_1280x720.jpg',
-    '1024x768': '_1024x768.jpg',
-};
-// Bing serves these thumbnails at 4:3 (320x240). Render dimensions must keep
-// the same aspect or thumbnails appear stretched.
-const THUMB_SUFFIX = '_320x240.jpg';
+import {SOURCES, getSource, resolveEnabled} from './sources/index.js';
+import {matchesResolution, probeJpegDimensions, resolutionDims} from './sources/common.js';
+
 const THUMB_WIDTH = 160;
-const THUMB_HEIGHT = 120;
+const THUMB_HEIGHT = 90;
 const ARCHIVE_COLUMNS = 4;
 const ARCHIVE_GRID_SPACING = 6;
-// Title/copyright labels are pinned to the archive-grid width so a long title
-// doesn't push the menu wider than the thumbnail strip below it.
+// Title/attribution labels are pinned to the archive-grid width so a long
+// title doesn't push the menu wider than the thumbnail strip below it.
 const INFO_MAX_WIDTH = ARCHIVE_COLUMNS * THUMB_WIDTH + (ARCHIVE_COLUMNS - 1) * ARCHIVE_GRID_SPACING;
 const FIRST_REFRESH_DELAY_SECONDS = 5;
-// Bing rotates per market around local midnight; we sample a few times early
-// in the day so the new image lands soon after publish without polling all
-// day. Values are minutes-of-day (00:05, 03:00, 09:00 local).
+// Sources rotate per local midnight; sample a few times early in the day so
+// the new image lands soon after a source's daily publish without polling
+// all day. Values are minutes-of-day (00:05, 03:00, 09:00 local).
 const REFRESH_TIME_OFFSETS_MINUTES = [5, 180, 540];
 // Floor on the scheduled delay — guards against same-second rescheduling if
 // the clock jumps or our target lands exactly now.
 const MIN_RESCHEDULE_SECONDS = 30;
-// Soft cap on the wallpaper download dir. A UHD Bing image is ~10MB so the
-// 8-entry archive sits around 80MB; 200MB leaves headroom for stray files
-// (user-added, pre-prune residuals) without letting the dir grow unbounded.
-const DISK_CACHE_BYTES = 200 * 1024 * 1024;
-const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) GNOME-Shell BingWallpaper/1.0';
+// Soft cap on the wallpaper download dir. A UHD image is ~10MB and the
+// archive caps at 30 entries, so the upper bound is ~300MB; 500MB leaves
+// headroom for stray files (user-added, pre-prune residuals).
+const DISK_CACHE_BYTES = 500 * 1024 * 1024;
+// Per Wikimedia API policy our user-agent must identify the project and
+// give a way to contact the operator. Other providers (Bing, APOD,
+// Unsplash, Pexels) accept this format unchanged.
+const USER_AGENT = 'daily-canvas/1.0 (+https://github.com/gcaton/gbw)';
 
-// Bing's HPImageArchive now returns the literal "Info" for every image's
-// `title` field; the real caption sits in `copyright`, followed by an
-// attribution in parentheses. Strip the trailing "(© Photographer/Agency)"
-// credit and use that as the display title.
-function _displayTitle(rawTitle, copyright) {
-    if (rawTitle && rawTitle !== 'Info')
-        return rawTitle;
-    const stripped = (copyright || '').replace(/\s*\([^()]*©[^()]*\)\s*$/, '').trim();
-    return stripped || rawTitle || '';
+// Short-codes used as a corner badge on archive thumbnails so the union grid
+// is legible at a glance (Bing leopard from a Wikimedia platypus etc.).
+const SOURCE_BADGES = {
+    bing: 'Bing',
+    apod: 'APOD',
+    unsplash: 'UN',
+    pexels: 'PX',
+    wikimedia: 'WC',
+};
+function _badgeFor(sourceId) {
+    return SOURCE_BADGES[sourceId] ?? '';
 }
 
 // Reference hues for GNOME's named accents (no `slate` here — it's the
@@ -93,7 +93,7 @@ function _pickAccent(path) {
     try {
         pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, ACCENT_SAMPLE_SIZE, ACCENT_SAMPLE_SIZE, true);
     } catch (e) {
-        logError(e, '[bing-wallpaper] could not load image for accent extraction');
+        logError(e, '[daily-canvas] could not load image for accent extraction');
         return null;
     }
     const pixels = pixbuf.get_pixels();
@@ -166,10 +166,10 @@ function _pickAccent(path) {
 const Indicator = GObject.registerClass(
 class Indicator extends PanelMenu.Button {
     _init(extension) {
-        super._init(0.0, _('Bing Wallpaper'));
+        super._init(0.0, _('Daily Canvas'));
         this._extension = extension;
 
-        const iconFile = Gio.File.new_for_path(`${extension.path}/icons/bing-wallpaper-symbolic.svg`);
+        const iconFile = Gio.File.new_for_path(`${extension.path}/icons/daily-canvas-symbolic.svg`);
         this.add_child(new St.Icon({
             gicon: new Gio.FileIcon({file: iconFile}),
             style_class: 'system-status-icon',
@@ -179,10 +179,10 @@ class Indicator extends PanelMenu.Button {
         this._configureWrappingLabel(this._titleItem.label);
         this.menu.addMenuItem(this._titleItem);
 
-        this._copyrightItem = new PopupMenu.PopupMenuItem('', {reactive: false});
-        this._configureWrappingLabel(this._copyrightItem.label);
-        this._copyrightItem.label.add_style_class_name('dim-label');
-        this.menu.addMenuItem(this._copyrightItem);
+        this._attributionItem = new PopupMenu.PopupMenuItem('', {reactive: false});
+        this._configureWrappingLabel(this._attributionItem.label);
+        this._attributionItem.label.add_style_class_name('dim-label');
+        this.menu.addMenuItem(this._attributionItem);
 
         this._statusItem = new PopupMenu.PopupMenuItem('', {reactive: false});
         this._statusItem.label.add_style_class_name('dim-label');
@@ -206,8 +206,20 @@ class Indicator extends PanelMenu.Button {
         saveCopy.connect('activate', () => this._extension.saveCurrentImageToPictures());
         this.menu.addMenuItem(saveCopy);
 
-        const openInfo = new PopupMenu.PopupMenuItem(_('Open Bing info page'));
-        openInfo.connect('activate', () => this._extension.openCopyrightLink());
+        const previousImage = new PopupMenu.PopupImageMenuItem(_('Previous image'), 'go-previous-symbolic');
+        previousImage.connect('activate', () => this._extension.navigateArchive(-1));
+        this.menu.addMenuItem(previousImage);
+
+        const nextImage = new PopupMenu.PopupImageMenuItem(_('Next image'), 'go-next-symbolic');
+        nextImage.connect('activate', () => this._extension.navigateArchive(1));
+        this.menu.addMenuItem(nextImage);
+
+        const randomImage = new PopupMenu.PopupImageMenuItem(_('Random from archive'), 'media-playlist-shuffle-symbolic');
+        randomImage.connect('activate', () => this._extension.randomArchiveImage());
+        this.menu.addMenuItem(randomImage);
+
+        const openInfo = new PopupMenu.PopupMenuItem(_('Open source page'));
+        openInfo.connect('activate', () => this._extension.openAttributionLink());
         this.menu.addMenuItem(openInfo);
 
         this._archiveSection = new PopupMenu.PopupSubMenuMenuItem(_('Archive'));
@@ -236,9 +248,15 @@ class Indicator extends PanelMenu.Button {
         this._statusItem.label.text = busy ? _('Updating…') : '';
     }
 
-    setMetadata({title, copyright, date}) {
-        this._titleItem.label.text = title || _('Bing Image of the Day');
-        this._copyrightItem.label.text = copyright || '';
+    // metadata: {title, attribution, license, sourceName, date}
+    setMetadata({title, attribution, license, sourceName, date}) {
+        this._titleItem.label.text = title || _('Daily Canvas');
+        const parts = [];
+        if (sourceName) parts.push(sourceName);
+        if (attribution) parts.push(attribution);
+        if (license) parts.push(license);
+        this._attributionItem.label.text = parts.join(' · ');
+
         const base = date ? _('Last update: %s').format(date) : '';
         const pinned = this._pinSwitch?.state ? _('Pinned') : '';
         this._statusItem.label.text = [base, pinned].filter(s => s).join(' · ');
@@ -284,33 +302,57 @@ class Indicator extends PanelMenu.Button {
             const dateLabel = entry.startdate
                 ? `${entry.startdate.slice(0, 4)}-${entry.startdate.slice(4, 6)}-${entry.startdate.slice(6, 8)}`
                 : '';
-            const tooltipBase = `${dateLabel} — ${entry.title || ''}`.replace(/^ — | — $/g, '').trim();
+            const sourceMeta = getSource(entry.source);
+            const sourceLabel = sourceMeta?.name || entry.source || '';
+            const tooltipBase = [sourceLabel, dateLabel, entry.title || ''].filter(s => s).join(' — ');
             const tooltip = tooltipBase
                 ? `${tooltipBase} (${_('right-click to pin')})`
                 : _('right-click to pin');
             button.set_accessible_name(tooltip);
 
-            const thumb = new St.Bin({
+            const thumb = new St.Widget({
                 width: THUMB_WIDTH,
                 height: THUMB_HEIGHT,
+                layout_manager: new Clutter.BinLayout(),
                 style: 'border-radius: 4px; background-color: rgba(255,255,255,0.06);',
             });
             if (entry.thumbPath && GLib.file_test(entry.thumbPath, GLib.FileTest.EXISTS)) {
-                thumb.set_child(new St.Icon({
+                thumb.add_child(new St.Icon({
                     gicon: new Gio.FileIcon({file: Gio.File.new_for_path(entry.thumbPath)}),
                     icon_size: THUMB_WIDTH,
                     width: THUMB_WIDTH,
                     height: THUMB_HEIGHT,
                     style: 'border-radius: 4px;',
+                    x_expand: true,
+                    y_expand: true,
                 }));
             } else {
-                thumb.set_child(new St.Icon({
+                thumb.add_child(new St.Icon({
                     icon_name: 'image-loading-symbolic',
                     icon_size: 24,
                     style_class: 'dim-label',
                     x_align: Clutter.ActorAlign.CENTER,
                     y_align: Clutter.ActorAlign.CENTER,
+                    x_expand: true,
+                    y_expand: true,
                 }));
+            }
+            // Source badge in the bottom-right so the union grid is legible
+            // across providers. Uses BinLayout so the icon underneath fills
+            // the thumb and the label sits on top.
+            const badgeText = _badgeFor(entry.source);
+            if (badgeText) {
+                const badge = new St.Label({
+                    text: badgeText,
+                    style: 'background-color: rgba(0,0,0,0.65); color: white;'
+                        + ' padding: 1px 5px; border-radius: 3px; margin: 4px;'
+                        + ' font-size: 8pt; font-weight: 600;',
+                    x_align: Clutter.ActorAlign.END,
+                    y_align: Clutter.ActorAlign.END,
+                    x_expand: true,
+                    y_expand: true,
+                });
+                thumb.add_child(badge);
             }
             button.set_child(thumb);
             button.connect('clicked', (_btn, mouseButton) => {
@@ -329,7 +371,7 @@ class Indicator extends PanelMenu.Button {
     }
 });
 
-export default class BingWallpaperExtension extends Extension {
+export default class DailyCanvasExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._session = new Soup.Session({user_agent: USER_AGENT, timeout: 30});
@@ -349,20 +391,32 @@ export default class BingWallpaperExtension extends Extension {
 
         this._scheduleNextTick();
         this._subscribeResumeSignal();
+
+        // React to source toggling: purge files belonging to sources the
+        // user just disabled, and force a refresh if the live wallpaper's
+        // source got disabled. Stash the previous list so we can diff.
+        this._enabledSourcesPrev = this._settings.get_strv('enabled-sources');
+        this._enabledSourcesHandler = this._settings.connect(
+            'changed::enabled-sources', () => this._onEnabledSourcesChanged());
     }
 
     // Sweep download + thumbs dirs, removing files whose YYYYMMDD prefix is
     // older than the oldest entry currently cached. We deliberately:
-    //   - skip files without a parseable YYYYMMDD_ prefix (likely user-added);
+    //   - skip files without a parseable {source}_{YYYYMMDD}_ prefix;
     //   - keep last-image-path even if older than the cutoff, so a pinned
     //     image isn't deleted out from under the live wallpaper;
     //   - silently ignore enumeration / unlink failures — best-effort cleanup.
     _pruneOldImages(dir, thumbDir, cache) {
-        const dates = cache.map(e => e.startdate).filter(s => /^\d{8}$/.test(s));
+        const dates = cache
+            .map(e => e.fetchedAt || e.startdate)
+            .filter(s => /^\d{8}$/.test(s));
         if (!dates.length)
             return;
         const cutoff = dates.reduce((a, b) => a < b ? a : b);
-        const liveImage = this._settings.get_string('last-image-path');
+        const protectedPaths = new Set([
+            this._settings.get_string('last-image-path'),
+            this._settings.get_string('pinned-image-path'),
+        ].filter(p => p));
 
         for (const target of [dir, thumbDir]) {
             let dirHandle;
@@ -381,11 +435,12 @@ export default class BingWallpaperExtension extends Extension {
                     if (info.get_file_type() !== Gio.FileType.REGULAR)
                         continue;
                     const name = info.get_name();
-                    const m = name.match(/^(\d{8})_/);
+                    // Filenames are `{source}_{YYYYMMDD}_{tail}`.
+                    const m = name.match(/^[a-z]+_(\d{8})_/);
                     if (!m || m[1] >= cutoff)
                         continue;
                     const path = GLib.build_filenamev([target, name]);
-                    if (path === liveImage)
+                    if (protectedPaths.has(path))
                         continue;
                     try {
                         Gio.File.new_for_path(path).delete(null);
@@ -512,7 +567,7 @@ export default class BingWallpaperExtension extends Extension {
                 this._scheduleNextTick();
             });
         } catch (e) {
-            logError(e, '[bing-wallpaper] could not subscribe to logind PrepareForSleep');
+            logError(e, '[daily-canvas] could not subscribe to logind PrepareForSleep');
         }
     }
 
@@ -572,6 +627,11 @@ export default class BingWallpaperExtension extends Extension {
             this._networkSignalId = null;
         }
         this._networkMonitor = null;
+        if (this._enabledSourcesHandler && this._settings) {
+            this._settings.disconnect(this._enabledSourcesHandler);
+            this._enabledSourcesHandler = null;
+        }
+        this._enabledSourcesPrev = null;
         if (this._cancellable) {
             this._cancellable.cancel();
             this._cancellable = null;
@@ -589,22 +649,23 @@ export default class BingWallpaperExtension extends Extension {
         this._indicator.setPinned(this._settings.get_boolean('pinned'));
         this._indicator.setMetadata(this._currentDisplayMetadata());
         try {
-            const cached = JSON.parse(this._settings.get_string('archive-cache'))
-                .map(e => ({...e, title: _displayTitle(e.title, e.copyright)}));
-            this._indicator.setArchive(
-                cached,
-                entry => this._applyArchiveEntry(entry),
-                entry => this._applyArchiveEntryAndPin(entry));
+            const cached = JSON.parse(this._settings.get_string('archive-cache'));
+            if (Array.isArray(cached) && cached.length) {
+                this._indicator.setArchive(
+                    cached,
+                    entry => this._applyArchiveEntry(entry),
+                    entry => this._applyArchiveEntryAndPin(entry));
+            }
         } catch (_e) {
             // ignore malformed cache
         }
     }
 
     // Toggle pin state. When pinning, snapshot the live image into the
-    // dedicated pinned-* keys so the indicator can show "Pinned: <title>"
+    // dedicated pinned-* keys so the indicator can show the pinned image
     // unambiguously and we have a stable record independent of the
     // last-image-* keys (which the daily refresh will overwrite even while
-    // we're pinned, since it still updates the archive cache).
+    // we're pinned).
     setPinned(pinned) {
         this._settings.set_boolean('pinned', pinned);
         if (pinned)
@@ -617,34 +678,42 @@ export default class BingWallpaperExtension extends Extension {
     }
 
     _capturePinnedSnapshot() {
-        this._settings.set_string('pinned-image-path', this._settings.get_string('last-image-path'));
-        this._settings.set_string('pinned-image-title', this._settings.get_string('last-image-title'));
-        this._settings.set_string('pinned-image-copyright', this._settings.get_string('last-image-copyright'));
-        this._settings.set_string('pinned-image-copyright-link', this._settings.get_string('last-image-copyright-link'));
+        const fields = [
+            'source', 'source-id', 'path', 'title',
+            'attribution', 'attribution-link', 'license',
+        ];
+        for (const f of fields)
+            this._settings.set_string(`pinned-image-${f}`, this._settings.get_string(`last-image-${f}`));
         this._settings.set_string('pinned-image-startdate', this._settings.get_string('last-update-date'));
     }
 
     _clearPinnedSnapshot() {
-        for (const k of ['pinned-image-path', 'pinned-image-title', 'pinned-image-copyright', 'pinned-image-copyright-link', 'pinned-image-startdate'])
+        const keys = [
+            'pinned-image-source', 'pinned-image-source-id',
+            'pinned-image-path', 'pinned-image-title',
+            'pinned-image-attribution', 'pinned-image-attribution-link',
+            'pinned-image-license', 'pinned-image-startdate',
+        ];
+        for (const k of keys)
             this._settings.set_string(k, '');
     }
 
     // Single source of truth for what the indicator shows: when pinned, the
-    // pinned snapshot wins; otherwise the live last-image-* values.
+    // pinned snapshot wins; otherwise the live last-image-* values. Returns
+    // the shape Indicator.setMetadata expects.
     _currentDisplayMetadata() {
-        if (this._settings.get_boolean('pinned')) {
-            const copyright = this._settings.get_string('pinned-image-copyright');
-            return {
-                title: _displayTitle(this._settings.get_string('pinned-image-title'), copyright),
-                copyright,
-                date: this._formatDate(this._settings.get_string('pinned-image-startdate')),
-            };
-        }
-        const copyright = this._settings.get_string('last-image-copyright');
+        const pinned = this._settings.get_boolean('pinned');
+        const prefix = pinned ? 'pinned-image-' : 'last-image-';
+        const get = key => this._settings.get_string(`${prefix}${key}`);
+        const sourceId = get('source');
+        const sourceMeta = sourceId ? getSource(sourceId) : null;
+        const dateKey = pinned ? get('startdate') : this._settings.get_string('last-update-date');
         return {
-            title: _displayTitle(this._settings.get_string('last-image-title'), copyright),
-            copyright,
-            date: this._formatDate(this._settings.get_string('last-update-date')),
+            title: get('title'),
+            attribution: get('attribution'),
+            license: get('license'),
+            sourceName: sourceMeta?.name ?? '',
+            date: this._formatDate(dateKey),
         };
     }
 
@@ -654,28 +723,70 @@ export default class BingWallpaperExtension extends Extension {
         return `${yyyymmdd.slice(0, 4)}-${yyyymmdd.slice(4, 6)}-${yyyymmdd.slice(6, 8)}`;
     }
 
-    _resolveMarket() {
-        const configured = this._settings.get_string('market');
-        if (configured && configured !== 'auto')
-            return configured;
-
-        for (const lang of GLib.get_language_names()) {
-            if (!lang || lang === 'C' || lang === 'POSIX')
-                continue;
-            const base = lang.split('.')[0];
-            if (base.includes('_')) {
-                const [language, region] = base.split('_');
-                return `${language}-${region}`;
-            }
-        }
-        return 'en-US';
-    }
-
     _resolveDownloadDir() {
         const configured = this._settings.get_string('download-folder');
         if (configured)
             return configured;
-        return GLib.build_filenamev([GLib.get_user_data_dir(), 'backgrounds', 'bing-wallpaper']);
+        return GLib.build_filenamev([GLib.get_user_data_dir(), 'backgrounds', 'daily-canvas']);
+    }
+
+    // Compose the args bag passed into a provider's fetchAvailable. Reads
+    // current settings; the source can ignore fields it doesn't use.
+    _providerArgs(count) {
+        return {
+            apiKey: this._apiKeyFor.bind(this),  // bound below — overwritten per call
+            resolution: this._settings.get_string('resolution'),
+            market: this._settings.get_string('bing-market'),
+            count,
+            session: this._session,
+            signal: this._cancellable,
+        };
+    }
+
+    // Map source-id → API key gschema key. Returns '' when no key is set or
+    // when the source doesn't need one.
+    _apiKeyFor(sourceId) {
+        const map = {
+            unsplash: 'unsplash-api-key',
+            pexels: 'pexels-api-key',
+            apod: 'nasa-api-key',
+        };
+        const key = map[sourceId];
+        return key ? this._settings.get_string(key) : '';
+    }
+
+    // Pick today's source from enabled-sources via daily-cycle-cursor. Day
+    // rollover (today's date != last-update-date with a non-empty last
+    // update) advances the cursor by one before picking, so each new day
+    // moves to the next enabled source.
+    _selectTodaySource() {
+        const enabled = this._settings.get_strv('enabled-sources');
+        const resolved = resolveEnabled(enabled);
+        if (!resolved.length)
+            return null;
+
+        const today = this._todayString();
+        const lastUpdate = this._settings.get_string('last-update-date');
+        if (lastUpdate && lastUpdate !== today) {
+            const cur = this._settings.get_int('daily-cycle-cursor');
+            this._settings.set_int('daily-cycle-cursor', cur + 1);
+        }
+        const cursor = this._settings.get_int('daily-cycle-cursor');
+        // Modulo can be negative for negative cursors; normalise.
+        const idx = ((cursor % resolved.length) + resolved.length) % resolved.length;
+        return resolved[idx];
+    }
+
+    // Persist successful fetch timestamp so Skip-to-next can rate-limit.
+    _markSourceFetched(sourceId) {
+        let map = {};
+        try {
+            map = JSON.parse(this._settings.get_string('source-last-fetched')) ?? {};
+        } catch (_e) {
+            map = {};
+        }
+        map[sourceId] = Math.floor(Date.now() / 1000);
+        this._settings.set_string('source-last-fetched', JSON.stringify(map));
     }
 
     // `force` skips the "already-have-today's-image" short-circuit. Used by
@@ -685,10 +796,6 @@ export default class BingWallpaperExtension extends Extension {
     async refresh(force) {
         if (this._busy)
             return;
-        // Skip silently when offline; arm a one-shot listener to retry when
-        // connectivity returns. A user-initiated `force` refresh still tries
-        // — the user explicitly asked, and a clearer error is more useful
-        // than silent no-op in that case.
         if (!force && !this._networkAvailable()) {
             this._armNetworkRetry();
             return;
@@ -701,87 +808,255 @@ export default class BingWallpaperExtension extends Extension {
             const haveCurrent = this._settings.get_string('last-update-date') === today
                 && GLib.file_test(this._settings.get_string('last-image-path'), GLib.FileTest.EXISTS);
 
-            const market = this._resolveMarket();
-            const archiveDays = this._settings.get_int('archive-days');
-            const images = await this._withRetry(() => this._fetchMetadata(market, archiveDays));
-            if (!images.length)
+            const source = this._selectTodaySource();
+            if (!source) {
+                log('[daily-canvas] refresh: no enabled sources, nothing to fetch');
                 return;
+            }
 
             const dir = this._resolveDownloadDir();
             GLib.mkdir_with_parents(dir, 0o755);
-
             const thumbDir = GLib.build_filenamev([dir, 'thumbs']);
             GLib.mkdir_with_parents(thumbDir, 0o755);
 
-            const cache = [];
-            for (const img of images) {
-                const url = this._buildImageUrl(img);
-                const thumbUrl = this._buildThumbUrl(img);
-                const path = GLib.build_filenamev([dir, this._safeFilename(img, url)]);
-                const thumbPath = GLib.build_filenamev([thumbDir, this._safeFilename(img, thumbUrl)]);
-                cache.push({
-                    startdate: img.startdate,
-                    title: _displayTitle(img.title, img.copyright),
-                    copyright: img.copyright,
-                    copyrightlink: img.copyrightlink,
-                    url,
-                    path,
-                    thumbUrl,
-                    thumbPath,
-                });
+            const archiveDays = this._settings.get_int('archive-days');
+            const args = {
+                apiKey: this._apiKeyFor(source.id),
+                resolution: this._settings.get_string('resolution'),
+                market: this._settings.get_string('bing-market'),
+                count: archiveDays,
+                session: this._session,
+                signal: this._cancellable,
+            };
+
+            const rawEntries = await this._withRetry(() => source.fetchAvailable(args));
+            this._markSourceFetched(source.id);
+            log(`[daily-canvas] ${source.id}: ${rawEntries.length} entries returned`);
+
+            // Path each entry against the local download dir using a
+            // source-prefixed filename. The prefix lets the disable-source
+            // purge (task 7) identify a file's origin from its name alone.
+            const sized = rawEntries.map(e => ({
+                ...e,
+                path: GLib.build_filenamev([dir, this._safeFilename(e, e.url)]),
+                thumbPath: GLib.build_filenamev([thumbDir, this._safeFilename(e, e.thumbUrl)]),
+            }));
+
+            // Pre-filter on declared dims. Entries with unknown dims (APOD)
+            // pass; we'll re-check after probing the downloaded JPEG.
+            const dims = resolutionDims(args.resolution);
+            const candidates = sized.filter(e => matchesResolution(e, dims.width, dims.height));
+            if (candidates.length === 0) {
+                log(`[daily-canvas] ${source.id}: no entries matched ${args.resolution}; keeping current wallpaper`);
+                return;
             }
 
-            // Download missing thumbs in parallel. allSettled (not all) so a
-            // single bad URL doesn't kill the rest of the archive.
-            await Promise.allSettled(cache.map(entry => {
-                if (GLib.file_test(entry.thumbPath, GLib.FileTest.EXISTS))
+            // Download missing thumbs for ALL candidates in parallel — the
+            // archive grid wants every entry visible. allSettled (not all)
+            // so a single bad URL doesn't kill the rest of the archive.
+            await Promise.allSettled(candidates.map(e => {
+                if (GLib.file_test(e.thumbPath, GLib.FileTest.EXISTS))
                     return Promise.resolve();
-                return this._downloadImage(entry.thumbUrl, entry.thumbPath).catch(e => {
-                    log(`[bing-wallpaper] thumb download failed for ${entry.thumbUrl}: ${e.message}`);
+                return this._downloadImage(e.thumbUrl, e.thumbPath).catch(err => {
+                    log(`[daily-canvas] thumb download failed for ${e.thumbUrl}: ${err.message}`);
                 });
             }));
 
-            this._settings.set_string('archive-cache', JSON.stringify(cache));
-
+            // Pick today's image: first candidate. Apply unless pinned and
+            // force not set, or we already have today's image and the user
+            // didn't ask for a forced refresh.
             const pinned = this._settings.get_boolean('pinned');
-            const today_meta = cache[0];
+            let applied = candidates[0];
             if (!pinned && (force || !haveCurrent)) {
-                const previousTitle = this._settings.get_string('last-image-title');
-                if (!GLib.file_test(today_meta.path, GLib.FileTest.EXISTS))
-                    await this._withRetry(() => this._downloadImage(today_meta.url, today_meta.path));
-                this._applyWallpaper(today_meta.path);
-                this._settings.set_string('last-update-date', today_meta.startdate || today);
-                this._settings.set_string('last-image-path', today_meta.path);
-                this._settings.set_string('last-image-title', today_meta.title || '');
-                this._settings.set_string('last-image-copyright', today_meta.copyright || '');
-                this._settings.set_string('last-image-copyright-link', today_meta.copyrightlink || '');
-
-                // Notify only when we actually swapped to a different image
-                // (skips first run, where previousTitle is empty, and skips
-                // re-applying the same image after force-refresh).
-                if (this._settings.get_boolean('notify-on-new-image')
-                    && previousTitle
-                    && today_meta.title
-                    && today_meta.title !== previousTitle) {
-                    Main.notify(_('Bing Wallpaper'), today_meta.title);
+                applied = await this._fetchAndVerifyEntry(candidates, dims);
+                if (!applied) {
+                    log(`[daily-canvas] ${source.id}: every candidate failed dim probe; keeping current wallpaper`);
+                    return;
                 }
+                this._applyEntry(applied);
+            }
+
+            // Build new archive cache: union with cached entries from OTHER
+            // sources (so rotation across sources accumulates a mixed
+            // history). The fresh batch goes first so today's pick is
+            // visible at the top of the grid; trim to archive-days.
+            const previousCache = this._readArchiveCache();
+            const otherSourceEntries = previousCache.filter(e => e.source !== source.id);
+            const newCache = [...candidates, ...otherSourceEntries].slice(0, archiveDays);
+            this._settings.set_string('archive-cache', JSON.stringify(newCache));
+
+            // Notify only when we actually swapped to a different image
+            // (skips first run, where previousTitle is empty, and skips
+            // re-applying the same image after force-refresh).
+            const previousTitle = this._settings.get_string('last-image-title');
+            if (applied && !pinned
+                && this._settings.get_boolean('notify-on-new-image')
+                && previousTitle && applied.title
+                && applied.title !== previousTitle) {
+                Main.notify(_('Daily Canvas'), applied.title);
             }
 
             this._indicator?.setMetadata(this._currentDisplayMetadata());
             this._indicator?.setArchive(
-                cache,
+                newCache,
                 entry => this._applyArchiveEntry(entry),
                 entry => this._applyArchiveEntryAndPin(entry));
 
-            this._pruneOldImages(dir, thumbDir, cache);
+            this._pruneOldImages(dir, thumbDir, newCache);
             this._enforceDiskCap(dir);
         } catch (e) {
-            logError(e, '[bing-wallpaper] refresh failed');
-            Main.notifyError(_('Bing Wallpaper'), e.message ?? String(e));
+            logError(e, '[daily-canvas] refresh failed');
+            Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
         } finally {
             this._busy = false;
             this._indicator?.setBusy(false);
         }
+    }
+
+    // Locate the live wallpaper in the archive cache. Returns -1 if it's
+    // not present (e.g. the source was just disabled and the entry purged,
+    // or the cache was rebuilt without it).
+    _findCurrentArchiveIndex(cache) {
+        const livePath = this._settings.get_string('last-image-path');
+        return cache.findIndex(e => e.path === livePath);
+    }
+
+    // Navigate the archive cache by `direction` (+1 next, -1 previous) with
+    // wrap-around. Cache is ordered newest-first so +1 walks back in time.
+    // If the live image isn't in the cache we land on the newest (next) or
+    // oldest (previous) entry as a sensible starting point.
+    async navigateArchive(direction) {
+        const cache = this._readArchiveCache();
+        if (!cache.length) {
+            Main.notify(_('Daily Canvas'), _('No archive yet.'));
+            return;
+        }
+        const current = this._findCurrentArchiveIndex(cache);
+        const idx = current === -1
+            ? (direction > 0 ? 0 : cache.length - 1)
+            : (current + direction + cache.length) % cache.length;
+        await this._applyArchiveEntry(cache[idx]);
+    }
+
+    async randomArchiveImage() {
+        const cache = this._readArchiveCache();
+        if (!cache.length) {
+            Main.notify(_('Daily Canvas'), _('No archive yet.'));
+            return;
+        }
+        const current = this._findCurrentArchiveIndex(cache);
+        if (cache.length === 1) {
+            await this._applyArchiveEntry(cache[0]);
+            return;
+        }
+        let pick;
+        do {
+            pick = Math.floor(Math.random() * cache.length);
+        } while (pick === current);
+        await this._applyArchiveEntry(cache[pick]);
+    }
+
+    // Source toggle handler. When enabled-sources changes, diff against the
+    // stashed previous list; for any source we just disabled, purge its
+    // entries from the archive cache and delete the corresponding files
+    // from disk. Live and pinned images are protected (the live one will
+    // be replaced on the next refresh anyway).
+    _onEnabledSourcesChanged() {
+        const newList = this._settings.get_strv('enabled-sources');
+        const removed = (this._enabledSourcesPrev || [])
+            .filter(id => !newList.includes(id));
+        this._enabledSourcesPrev = newList;
+        if (!removed.length)
+            return;
+
+        log(`[daily-canvas] sources disabled: ${removed.join(',')} — purging files`);
+        const removedSet = new Set(removed);
+        const cache = this._readArchiveCache();
+        const survivors = cache.filter(e => !removedSet.has(e.source));
+        const purged = cache.filter(e => removedSet.has(e.source));
+        this._settings.set_string('archive-cache', JSON.stringify(survivors));
+
+        const protectedPaths = new Set([
+            this._settings.get_string('last-image-path'),
+            this._settings.get_string('pinned-image-path'),
+        ].filter(p => p));
+        for (const e of purged) {
+            for (const p of [e.path, e.thumbPath]) {
+                if (!p || protectedPaths.has(p))
+                    continue;
+                try {
+                    Gio.File.new_for_path(p).delete(null);
+                } catch (_e) {
+                    // best-effort
+                }
+            }
+        }
+
+        // If the live wallpaper came from a now-disabled source, refresh
+        // immediately so we're not displaying it any longer than necessary.
+        const liveSource = this._settings.get_string('last-image-source');
+        if (liveSource && removedSet.has(liveSource)) {
+            log(`[daily-canvas] live wallpaper was from disabled source ${liveSource}; forcing refresh`);
+            this.refresh(true);
+        } else {
+            // Otherwise just update the archive grid in place.
+            this._indicator?.setArchive(
+                survivors,
+                entry => this._applyArchiveEntry(entry),
+                entry => this._applyArchiveEntryAndPin(entry));
+        }
+    }
+
+    // Walk `candidates` in order: download each, probe its JPEG dims if the
+    // provider didn't supply them, and return the first one that matches the
+    // user's resolution. Used by refresh() to avoid applying a portrait /
+    // undersized APOD entry after the pre-filter passed it through on
+    // unknown dims.
+    async _fetchAndVerifyEntry(candidates, dims) {
+        for (const entry of candidates) {
+            try {
+                if (!GLib.file_test(entry.path, GLib.FileTest.EXISTS))
+                    await this._withRetry(() => this._downloadImage(entry.url, entry.path));
+            } catch (e) {
+                log(`[daily-canvas] download failed for ${entry.url}: ${e.message}`);
+                continue;
+            }
+            if (!entry.width || !entry.height) {
+                const probed = probeJpegDimensions(entry.path);
+                if (probed) {
+                    entry.width = probed.width;
+                    entry.height = probed.height;
+                }
+            }
+            if (matchesResolution(entry, dims.width, dims.height))
+                return entry;
+            log(`[daily-canvas] entry ${entry.sourceId} fails resolution check (${entry.width}x${entry.height})`);
+        }
+        return null;
+    }
+
+    _readArchiveCache() {
+        try {
+            const cached = JSON.parse(this._settings.get_string('archive-cache'));
+            return Array.isArray(cached) ? cached : [];
+        } catch (_e) {
+            return [];
+        }
+    }
+
+    // Apply an entry as the current wallpaper and persist last-image-* state.
+    // Used both by refresh() and _applyArchiveEntry; centralised so the keys
+    // can never drift out of sync.
+    _applyEntry(entry) {
+        this._applyWallpaper(entry.path);
+        this._settings.set_string('last-update-date', entry.startdate || this._todayString());
+        this._settings.set_string('last-image-source', entry.source || '');
+        this._settings.set_string('last-image-source-id', entry.sourceId || '');
+        this._settings.set_string('last-image-path', entry.path);
+        this._settings.set_string('last-image-title', entry.title || '');
+        this._settings.set_string('last-image-attribution', entry.attribution || '');
+        this._settings.set_string('last-image-attribution-link', entry.attributionLink || '');
+        this._settings.set_string('last-image-license', entry.licenseLabel || '');
     }
 
     async _applyArchiveEntry(entry) {
@@ -795,19 +1070,11 @@ export default class BingWallpaperExtension extends Extension {
                 GLib.mkdir_with_parents(dir, 0o755);
                 await this._withRetry(() => this._downloadImage(entry.url, entry.path));
             }
-            this._applyWallpaper(entry.path);
-            this._settings.set_string('last-image-path', entry.path);
-            this._settings.set_string('last-image-title', entry.title || '');
-            this._settings.set_string('last-image-copyright', entry.copyright || '');
-            this._settings.set_string('last-image-copyright-link', entry.copyrightlink || '');
-            this._indicator?.setMetadata({
-                title: entry.title,
-                copyright: entry.copyright,
-                date: this._formatDate(entry.startdate),
-            });
+            this._applyEntry(entry);
+            this._indicator?.setMetadata(this._currentDisplayMetadata());
         } catch (e) {
-            logError(e, '[bing-wallpaper] archive apply failed');
-            Main.notifyError(_('Bing Wallpaper'), e.message ?? String(e));
+            logError(e, '[daily-canvas] archive apply failed');
+            Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
         } finally {
             this._busy = false;
             this._indicator?.setBusy(false);
@@ -817,14 +1084,17 @@ export default class BingWallpaperExtension extends Extension {
     // Apply the chosen archive entry and record it as the pinned image.
     // We bypass setPinned()'s "snapshot the live image" path because the
     // entry might be older than the live image — we want THIS entry pinned,
-    // identified by its own startdate/title.
+    // identified by its own startdate/title/source.
     async _applyArchiveEntryAndPin(entry) {
         await this._applyArchiveEntry(entry);
         this._settings.set_boolean('pinned', true);
+        this._settings.set_string('pinned-image-source', entry.source || '');
+        this._settings.set_string('pinned-image-source-id', entry.sourceId || '');
         this._settings.set_string('pinned-image-path', entry.path);
         this._settings.set_string('pinned-image-title', entry.title || '');
-        this._settings.set_string('pinned-image-copyright', entry.copyright || '');
-        this._settings.set_string('pinned-image-copyright-link', entry.copyrightlink || '');
+        this._settings.set_string('pinned-image-attribution', entry.attribution || '');
+        this._settings.set_string('pinned-image-attribution-link', entry.attributionLink || '');
+        this._settings.set_string('pinned-image-license', entry.licenseLabel || '');
         this._settings.set_string('pinned-image-startdate', entry.startdate || '');
         this._indicator?.setPinned(true);
         this._indicator?.setMetadata(this._currentDisplayMetadata());
@@ -834,28 +1104,15 @@ export default class BingWallpaperExtension extends Extension {
         return GLib.DateTime.new_now_local().format('%Y%m%d');
     }
 
-    _buildImageUrl(meta) {
-        const suffix = RESOLUTION_SUFFIXES[this._settings.get_string('resolution')] ?? RESOLUTION_SUFFIXES['UHD'];
-        const base = meta.urlbase ?? '';
-        if (base)
-            return `${BING_HOST}${base}${suffix}`;
-        return meta.url?.startsWith('http') ? meta.url : `${BING_HOST}${meta.url}`;
-    }
-
-    _buildThumbUrl(meta) {
-        const base = meta.urlbase ?? '';
-        if (base)
-            return `${BING_HOST}${base}${THUMB_SUFFIX}`;
-        return meta.url?.startsWith('http') ? meta.url : `${BING_HOST}${meta.url}`;
-    }
-
-    // Bing controls the URL we derive these names from, so sanitize before
-    // touching the filesystem — never trust upstream input as a path.
-    _safeFilename(meta, url) {
-        const date = meta.startdate || this._todayString();
-        const tail = url.split('/').pop().split('?')[0];
+    // Sources control the URL we derive these names from, so sanitize before
+    // touching the filesystem — never trust upstream input as a path. The
+    // source prefix lets the disable-source purge identify origin from name.
+    _safeFilename(entry, url) {
+        const source = (entry.source || 'unknown').replace(/[^a-z0-9]+/gi, '');
+        const date = entry.startdate || entry.fetchedAt || this._todayString();
+        const tail = (url || '').split('/').pop().split('?')[0] || 'image.jpg';
         const sanitized = tail.replace(/[^a-zA-Z0-9._-]+/g, '_');
-        return `${date}_${sanitized}`;
+        return `${source}_${date}_${sanitized}`;
     }
 
     // Run `fn` and retry once after a short delay on rejection. Wraps Soup
@@ -873,7 +1130,7 @@ export default class BingWallpaperExtension extends Extension {
                 lastErr = e;
                 if (i === attempts - 1)
                     break;
-                log(`[bing-wallpaper] transient fetch failure, retrying in ${delaySeconds}s: ${e.message}`);
+                log(`[daily-canvas] transient fetch failure, retrying in ${delaySeconds}s: ${e.message}`);
                 try {
                     await this._cancellableSleep(delaySeconds);
                 } catch (_e) {
@@ -910,30 +1167,6 @@ export default class BingWallpaperExtension extends Extension {
                     reject(new Error('cancelled'));
                 });
             }
-        });
-    }
-
-    // Bing's HPImageArchive caps `n` at 8; values above that are silently
-    // truncated. Clamp to keep the request honest.
-    _fetchMetadata(market, count) {
-        const n = Math.max(1, Math.min(8, count | 0 || 1));
-        const url = `${BING_API}&n=${n}&mkt=${encodeURIComponent(market)}`;
-        return new Promise((resolve, reject) => {
-            const message = Soup.Message.new('GET', url);
-            this._session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, this._cancellable, (session, res) => {
-                try {
-                    const bytes = session.send_and_read_finish(res);
-                    if (message.get_status() !== Soup.Status.OK) {
-                        reject(new Error(`Bing API HTTP ${message.get_status()}`));
-                        return;
-                    }
-                    const decoder = new TextDecoder('utf-8');
-                    const payload = JSON.parse(decoder.decode(bytes.get_data()));
-                    resolve(payload?.images ?? []);
-                } catch (e) {
-                    reject(e);
-                }
-            });
         });
     }
 
@@ -977,7 +1210,7 @@ export default class BingWallpaperExtension extends Extension {
                 screensaver.set_string('picture-uri', uri);
                 screensaver.set_string('picture-options', 'zoom');
             } catch (e) {
-                logError(e, '[bing-wallpaper] could not update lock screen');
+                logError(e, '[daily-canvas] could not update lock screen');
             }
         }
 
@@ -1011,13 +1244,13 @@ export default class BingWallpaperExtension extends Extension {
             // happen to load this extension don't throw on set_string.
             const keys = iface.list_keys();
             if (!keys.includes('accent-color')) {
-                log('[bing-wallpaper] accent-color key not present on this GNOME version, skipping');
+                log('[daily-canvas] accent-color key not present on this GNOME version, skipping');
                 return;
             }
             iface.set_string('accent-color', accent);
-            log(`[bing-wallpaper] set accent-color to ${accent}`);
+            log(`[daily-canvas] set accent-color to ${accent}`);
         } catch (e) {
-            logError(e, '[bing-wallpaper] accent-color update failed');
+            logError(e, '[daily-canvas] accent-color update failed');
         }
     }
 
@@ -1029,18 +1262,18 @@ export default class BingWallpaperExtension extends Extension {
         try {
             Gio.AppInfo.launch_default_for_uri(file.get_uri(), null);
         } catch (e) {
-            logError(e, '[bing-wallpaper] could not open image');
+            logError(e, '[daily-canvas] could not open image');
         }
     }
 
-    openCopyrightLink() {
-        const link = this._settings.get_string('last-image-copyright-link');
+    openAttributionLink() {
+        const link = this._settings.get_string('last-image-attribution-link');
         if (!link)
             return;
         try {
             Gio.AppInfo.launch_default_for_uri(link, null);
         } catch (e) {
-            logError(e, '[bing-wallpaper] could not open copyright link');
+            logError(e, '[daily-canvas] could not open attribution link');
         }
     }
 
@@ -1050,7 +1283,7 @@ export default class BingWallpaperExtension extends Extension {
     saveCurrentImageToPictures() {
         const src = this._settings.get_string('last-image-path');
         if (!src || !GLib.file_test(src, GLib.FileTest.EXISTS)) {
-            Main.notify(_('Bing Wallpaper'), _('No image to save yet.'));
+            Main.notify(_('Daily Canvas'), _('No image to save yet.'));
             return;
         }
 
@@ -1059,20 +1292,22 @@ export default class BingWallpaperExtension extends Extension {
         try {
             GLib.mkdir_with_parents(picturesDir, 0o755);
         } catch (e) {
-            logError(e, '[bing-wallpaper] could not create Pictures directory');
-            Main.notifyError(_('Bing Wallpaper'), e.message ?? String(e));
+            logError(e, '[daily-canvas] could not create Pictures directory');
+            Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
             return;
         }
 
+        const source = this._settings.get_string('last-image-source') || 'image';
         const date = this._settings.get_string('last-update-date') || this._todayString();
         const title = this._settings.get_string('last-image-title') || 'image';
         const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'image';
         const ext = (src.match(/\.[a-zA-Z0-9]+$/) || ['.jpg'])[0];
 
-        let candidate = GLib.build_filenamev([picturesDir, `bing-${date}-${slug}${ext}`]);
+        const baseName = `daily-${source}-${date}-${slug}`;
+        let candidate = GLib.build_filenamev([picturesDir, `${baseName}${ext}`]);
         let n = 1;
         while (GLib.file_test(candidate, GLib.FileTest.EXISTS)) {
-            candidate = GLib.build_filenamev([picturesDir, `bing-${date}-${slug} (${n})${ext}`]);
+            candidate = GLib.build_filenamev([picturesDir, `${baseName} (${n})${ext}`]);
             n++;
         }
 
@@ -1082,10 +1317,10 @@ export default class BingWallpaperExtension extends Extension {
                 Gio.FileCopyFlags.NONE,
                 null, null
             );
-            Main.notify(_('Bing Wallpaper'), _('Saved to %s').format(candidate));
+            Main.notify(_('Daily Canvas'), _('Saved to %s').format(candidate));
         } catch (e) {
-            logError(e, '[bing-wallpaper] could not save copy');
-            Main.notifyError(_('Bing Wallpaper'), e.message ?? String(e));
+            logError(e, '[daily-canvas] could not save copy');
+            Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
         }
     }
 }

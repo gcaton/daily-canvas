@@ -1,7 +1,8 @@
-UUID := bing-backdrop@gcaton.github.com
+UUID := daily-canvas@gcaton.github.com
 EXT_DIR := $(HOME)/.local/share/gnome-shell/extensions/$(UUID)
 SRC := metadata.json extension.js prefs.js
-SCHEMA := schemas/org.gnome.shell.extensions.bing-wallpaper.gschema.xml
+SCHEMA := schemas/org.gnome.shell.extensions.daily-canvas.gschema.xml
+SOURCES_DIR := sources
 
 .PHONY: all schemas install reinstall uninstall enable disable logs pack
 
@@ -13,11 +14,12 @@ schemas/gschemas.compiled: $(SCHEMA)
 	glib-compile-schemas schemas/
 
 install: schemas
-	mkdir -p "$(EXT_DIR)/schemas" "$(EXT_DIR)/icons"
+	mkdir -p "$(EXT_DIR)/schemas" "$(EXT_DIR)/icons" "$(EXT_DIR)/$(SOURCES_DIR)"
 	cp $(SRC) "$(EXT_DIR)/"
 	cp icons/*.svg "$(EXT_DIR)/icons/"
 	cp $(SCHEMA) "$(EXT_DIR)/schemas/"
 	cp schemas/gschemas.compiled "$(EXT_DIR)/schemas/"
+	cp $(SOURCES_DIR)/*.js "$(EXT_DIR)/$(SOURCES_DIR)/" 2>/dev/null || true
 
 reinstall: uninstall install
 
@@ -36,5 +38,6 @@ logs:
 pack: schemas
 	gnome-extensions pack --force \
 		--extra-source=icons \
+		--extra-source=$(SOURCES_DIR) \
 		--schema=$(SCHEMA) \
 		.

@@ -1,0 +1,203 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="daily-canvas">
+    <enum id="org.gnome.shell.extensions.daily-canvas.resolution">
+        <value nick="UHD" value="0"/>
+        <value nick="1920x1200" value="1"/>
+        <value nick="1920x1080" value="2"/>
+        <value nick="1366x768" value="3"/>
+        <value nick="1280x720" value="4"/>
+        <value nick="1024x768" value="5"/>
+    </enum>
+
+    <enum id="org.gnome.shell.extensions.daily-canvas.rotation-strategy">
+        <value nick="daily-cycle" value="0"/>
+    </enum>
+
+    <schema id="org.gnome.shell.extensions.daily-canvas" path="/org/gnome/shell/extensions/daily-canvas/">
+        <!-- Sources the user has enabled. The order is significant: it defines the daily-cycle rotation order. -->
+        <key name="enabled-sources" type="as">
+            <default>['bing']</default>
+            <summary>Enabled photo sources</summary>
+            <description>List of source ids in rotation order. Valid ids: bing, apod, unsplash, pexels, wikimedia.</description>
+        </key>
+
+        <key name="rotation-strategy" enum="org.gnome.shell.extensions.daily-canvas.rotation-strategy">
+            <default>"daily-cycle"</default>
+            <summary>How to choose today's source from enabled-sources</summary>
+        </key>
+
+        <key name="daily-cycle-cursor" type="i">
+            <default>0</default>
+            <summary>Round-robin index into enabled-sources for today's pick</summary>
+            <description>Advanced once per day on rollover, and by Skip-to-next.</description>
+        </key>
+
+        <key name="resolution" enum="org.gnome.shell.extensions.daily-canvas.resolution">
+            <default>"UHD"</default>
+            <summary>Preferred image resolution</summary>
+            <description>Used as the matching target for all sources; entries below this resolution or with a wildly different aspect are skipped.</description>
+        </key>
+
+        <!-- Bing-specific. -->
+        <key name="bing-market" type="s">
+            <default>"auto"</default>
+            <summary>Bing market code</summary>
+            <description>Market code such as en-US, en-GB, ja-JP. "auto" derives the value from the system locale. Only used when the Bing source is enabled.</description>
+        </key>
+
+        <!-- API keys. Empty string means the user has not provided one. -->
+        <key name="unsplash-api-key" type="s">
+            <default>""</default>
+            <summary>Unsplash Access Key (Client-ID)</summary>
+        </key>
+
+        <key name="pexels-api-key" type="s">
+            <default>""</default>
+            <summary>Pexels API key</summary>
+        </key>
+
+        <key name="nasa-api-key" type="s">
+            <default>""</default>
+            <summary>NASA api.nasa.gov API key</summary>
+            <description>Empty string falls back to DEMO_KEY (heavily rate-limited).</description>
+        </key>
+
+        <!-- General behaviour. -->
+        <key name="set-dark-wallpaper" type="b">
+            <default>true</default>
+            <summary>Also set the dark-mode wallpaper</summary>
+        </key>
+
+        <key name="set-lock-screen" type="b">
+            <default>false</default>
+            <summary>Also set the GDM lock screen wallpaper</summary>
+        </key>
+
+        <key name="set-accent-color" type="b">
+            <default>false</default>
+            <summary>Match the GNOME accent colour to the wallpaper</summary>
+            <description>When enabled, picks the closest GNOME named accent (red, orange, yellow, green, teal, blue, purple, pink, slate) from the dominant hue of the current image and writes it to org.gnome.desktop.interface accent-color.</description>
+        </key>
+
+        <key name="notify-on-new-image" type="b">
+            <default>false</default>
+            <summary>Show a notification when the wallpaper changes to a new daily image</summary>
+        </key>
+
+        <key name="download-folder" type="s">
+            <default>""</default>
+            <summary>Directory to store downloaded wallpapers</summary>
+            <description>Empty string means $XDG_DATA_HOME/backgrounds/daily-canvas.</description>
+        </key>
+
+        <key name="archive-days" type="i">
+            <default>7</default>
+            <range min="1" max="30"/>
+            <summary>Maximum entries to keep in the archive grid</summary>
+            <description>Per-source limit when fetching where the source supports it; also the size of the union archive grid.</description>
+        </key>
+
+        <!-- Persisted state. -->
+        <key name="cache-version" type="i">
+            <default>1</default>
+            <summary>Internal version of the archive-cache shape</summary>
+        </key>
+
+        <key name="archive-cache" type="s">
+            <default>"[]"</default>
+            <summary>Cached JSON array of recent images across enabled sources</summary>
+        </key>
+
+        <key name="source-last-fetched" type="s">
+            <default>"{}"</default>
+            <summary>JSON map of source-id to unix timestamp of last successful fetch</summary>
+            <description>Used to avoid hammering rate-limited APIs on rapid Skip-to-next presses.</description>
+        </key>
+
+        <key name="last-update-date" type="s">
+            <default>""</default>
+            <summary>YYYYMMDD of the last successful refresh</summary>
+        </key>
+
+        <key name="last-image-source" type="s">
+            <default>""</default>
+            <summary>Source id of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-source-id" type="s">
+            <default>""</default>
+            <summary>Provider-stable id of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-path" type="s">
+            <default>""</default>
+            <summary>Local path of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-title" type="s">
+            <default>""</default>
+            <summary>Title of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-attribution" type="s">
+            <default>""</default>
+            <summary>Attribution string (photographer / agency / © line) of the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-attribution-link" type="s">
+            <default>""</default>
+            <summary>Provider page URL for the most recently applied wallpaper</summary>
+        </key>
+
+        <key name="last-image-license" type="s">
+            <default>""</default>
+            <summary>Licence label (e.g. "CC BY-SA 4.0") of the most recently applied wallpaper, if any</summary>
+        </key>
+
+        <key name="pinned" type="b">
+            <default>false</default>
+            <summary>Pin the current wallpaper</summary>
+            <description>When true, the periodic refresh will not change the wallpaper. Selecting an archive entry still applies it. Toggling off resumes daily updates and immediately applies today's image.</description>
+        </key>
+
+        <key name="pinned-image-source" type="s">
+            <default>""</default>
+            <summary>Source id of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-source-id" type="s">
+            <default>""</default>
+            <summary>Provider-stable id of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-path" type="s">
+            <default>""</default>
+            <summary>Local path of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-title" type="s">
+            <default>""</default>
+            <summary>Title of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-attribution" type="s">
+            <default>""</default>
+            <summary>Attribution string of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-attribution-link" type="s">
+            <default>""</default>
+            <summary>Provider page URL for the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-license" type="s">
+            <default>""</default>
+            <summary>Licence label of the pinned image, if any</summary>
+        </key>
+
+        <key name="pinned-image-startdate" type="s">
+            <default>""</default>
+            <summary>YYYYMMDD startdate of the pinned image, if any (sources that publish a date)</summary>
+        </key>
+    </schema>
+</schemalist>
