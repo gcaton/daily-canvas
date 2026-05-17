@@ -10,8 +10,9 @@ import * as apod from './apod.js';
 import * as unsplash from './unsplash.js';
 import * as pexels from './pexels.js';
 import * as wikimedia from './wikimedia.js';
+import * as local from './local.js';
 
-export const SOURCES = [bing, apod, unsplash, pexels, wikimedia];
+export const SOURCES = [bing, apod, unsplash, pexels, wikimedia, local];
 
 const _byId = new Map(SOURCES.map(s => [s.id, s]));
 

@@ -32,11 +32,19 @@ import {matchesResolution, probeJpegDimensions, resolutionDims} from './sources/
 
 const THUMB_WIDTH = 160;
 const THUMB_HEIGHT = 90;
-const ARCHIVE_COLUMNS = 4;
+// Archive renders one row per enabled source, newest→oldest left-to-right,
+// capped at this many thumbs per row. Determines the menu width via
+// INFO_MAX_WIDTH below.
+const ARCHIVE_PER_SOURCE = 5;
 const ARCHIVE_GRID_SPACING = 6;
 // Title/attribution labels are pinned to the archive-grid width so a long
 // title doesn't push the menu wider than the thumbnail strip below it.
-const INFO_MAX_WIDTH = ARCHIVE_COLUMNS * THUMB_WIDTH + (ARCHIVE_COLUMNS - 1) * ARCHIVE_GRID_SPACING;
+const INFO_MAX_WIDTH = ARCHIVE_PER_SOURCE * THUMB_WIDTH + (ARCHIVE_PER_SOURCE - 1) * ARCHIVE_GRID_SPACING;
+// Hero preview at the top of the menu shows the current wallpaper as a wide
+// thumbnail. Width matches the archive grid so the menu has a consistent
+// gutter; height is just under 16:9 to keep the menu manageable in size.
+const HERO_WIDTH = INFO_MAX_WIDTH;
+const HERO_HEIGHT = 240;
 const FIRST_REFRESH_DELAY_SECONDS = 5;
 // Sources rotate per local midnight; sample a few times early in the day so
 // the new image lands soon after a source's daily publish without polling
@@ -53,19 +61,6 @@ const DISK_CACHE_BYTES = 500 * 1024 * 1024;
 // give a way to contact the operator. Other providers (Bing, APOD,
 // Unsplash, Pexels) accept this format unchanged.
 const USER_AGENT = 'daily-canvas/1.0 (+https://github.com/gcaton/gbw)';
-
-// Short-codes used as a corner badge on archive thumbnails so the union grid
-// is legible at a glance (Bing leopard from a Wikimedia platypus etc.).
-const SOURCE_BADGES = {
-    bing: 'Bing',
-    apod: 'APOD',
-    unsplash: 'UN',
-    pexels: 'PX',
-    wikimedia: 'WC',
-};
-function _badgeFor(sourceId) {
-    return SOURCE_BADGES[sourceId] ?? '';
-}
 
 // Reference hues for GNOME's named accents (no `slate` here — it's the
 // fallback for desaturated images, not a hue).
@@ -175,8 +170,35 @@ class Indicator extends PanelMenu.Button {
             style_class: 'system-status-icon',
         }));
 
+        // Hero preview: wide thumbnail of the current wallpaper at the top
+        // of the menu. Sits in a fixed-size container with a placeholder
+        // icon shown until an image lands.
+        const heroItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._heroBox = new St.Widget({
+            width: HERO_WIDTH,
+            height: HERO_HEIGHT,
+            style: 'background-color: rgba(255,255,255,0.06); border-radius: 8px;',
+            layout_manager: new Clutter.BinLayout(),
+            x_expand: true,
+        });
+        this._heroPlaceholder = new St.Icon({
+            icon_name: 'image-x-generic-symbolic',
+            icon_size: 48,
+            style_class: 'dim-label',
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
+            y_expand: true,
+        });
+        this._heroBox.add_child(this._heroPlaceholder);
+        heroItem.add_child(this._heroBox);
+        this.menu.addMenuItem(heroItem);
+
         this._titleItem = new PopupMenu.PopupMenuItem(_('No wallpaper yet'), {reactive: false});
         this._configureWrappingLabel(this._titleItem.label);
+        // Slightly heavier title for visual hierarchy against the dim
+        // attribution line beneath it.
+        this._titleItem.label.style = 'font-weight: 600;';
         this.menu.addMenuItem(this._titleItem);
 
         this._attributionItem = new PopupMenu.PopupMenuItem('', {reactive: false});
@@ -190,43 +212,86 @@ class Indicator extends PanelMenu.Button {
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        this._pinSwitch = new PopupMenu.PopupSwitchMenuItem(_('Pin current image'), false);
-        this._pinSwitch.connect('toggled', (_item, state) => this._extension.setPinned(state));
-        this.menu.addMenuItem(this._pinSwitch);
+        const toolbar = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const toolbarColumn = new St.BoxLayout({
+            vertical: true,
+            x_expand: true,
+        });
+        const toolbarBox = new St.BoxLayout({
+            vertical: false,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.CENTER,
+            style: 'spacing: 12px;',
+        });
+        this._toolbarHint = new St.Label({
+            text: '',
+            x_expand: true,
+            x_align: Clutter.ActorAlign.CENTER,
+            style: 'font-size: 0.85em; opacity: 0.7; padding-top: 4px; min-height: 1.2em;',
+        });
+        const attachHint = (btn, getText) => {
+            btn.connect('notify::hover', () => {
+                this._toolbarHint.text = btn.hover ? getText() : '';
+            });
+        };
+        const makeToolButton = (iconName, accessibleName, onClick) => {
+            const btn = new St.Button({
+                style_class: 'button',
+                style: 'padding: 6px; border-radius: 6px;',
+                can_focus: true,
+                track_hover: true,
+                child: new St.Icon({icon_name: iconName, icon_size: 16}),
+            });
+            btn.set_accessible_name(accessibleName);
+            btn.connect('clicked', () => {
+                onClick();
+            });
+            attachHint(btn, () => accessibleName);
+            return btn;
+        };
+        toolbarBox.add_child(makeToolButton('go-previous-symbolic', _('Previous image'),
+            () => this._extension.navigateArchive(-1)));
+        toolbarBox.add_child(makeToolButton('media-playlist-shuffle-symbolic', _('Random from archive'),
+            () => this._extension.randomArchiveImage()));
+        toolbarBox.add_child(makeToolButton('go-next-symbolic', _('Next image'),
+            () => this._extension.navigateArchive(1)));
+        toolbarBox.add_child(makeToolButton('document-open-symbolic', _('Open current image'),
+            () => this._extension.openCurrentImage()));
+        toolbarBox.add_child(makeToolButton('document-save-as-symbolic', _('Save copy to Pictures'),
+            () => this._extension.saveCurrentImageToPictures()));
+        toolbarBox.add_child(makeToolButton('web-browser-symbolic', _('Open source page'),
+            () => this._extension.openAttributionLink()));
 
-        const refresh = new PopupMenu.PopupMenuItem(_('Refresh now'));
-        refresh.connect('activate', () => this._extension.refresh(true));
-        this.menu.addMenuItem(refresh);
+        this._pinButton = new St.Button({
+            style_class: 'button',
+            style: 'padding: 6px; border-radius: 6px;',
+            can_focus: true,
+            track_hover: true,
+            toggle_mode: true,
+            child: new St.Icon({icon_name: 'non-starred-symbolic', icon_size: 16}),
+        });
+        this._pinButton.set_accessible_name(_('Pin current image'));
+        this._pinButton.connect('clicked', () => {
+            this._extension.setPinned(this._pinButton.checked);
+        });
+        attachHint(this._pinButton,
+            () => this._pinButton.checked ? _('Unpin current image') : _('Pin current image'));
+        toolbarBox.add_child(this._pinButton);
 
-        const openImage = new PopupMenu.PopupMenuItem(_('Open current image'));
-        openImage.connect('activate', () => this._extension.openCurrentImage());
-        this.menu.addMenuItem(openImage);
+        toolbarBox.add_child(makeToolButton('view-refresh-symbolic', _('Refresh now'),
+            () => this._extension.refresh(true)));
 
-        const saveCopy = new PopupMenu.PopupMenuItem(_('Save copy to Pictures'));
-        saveCopy.connect('activate', () => this._extension.saveCurrentImageToPictures());
-        this.menu.addMenuItem(saveCopy);
+        toolbarColumn.add_child(toolbarBox);
+        toolbarColumn.add_child(this._toolbarHint);
+        toolbar.add_child(toolbarColumn);
+        this.menu.addMenuItem(toolbar);
 
-        const previousImage = new PopupMenu.PopupImageMenuItem(_('Previous image'), 'go-previous-symbolic');
-        previousImage.connect('activate', () => this._extension.navigateArchive(-1));
-        this.menu.addMenuItem(previousImage);
-
-        const nextImage = new PopupMenu.PopupImageMenuItem(_('Next image'), 'go-next-symbolic');
-        nextImage.connect('activate', () => this._extension.navigateArchive(1));
-        this.menu.addMenuItem(nextImage);
-
-        const randomImage = new PopupMenu.PopupImageMenuItem(_('Random from archive'), 'media-playlist-shuffle-symbolic');
-        randomImage.connect('activate', () => this._extension.randomArchiveImage());
-        this.menu.addMenuItem(randomImage);
-
-        const openInfo = new PopupMenu.PopupMenuItem(_('Open source page'));
-        openInfo.connect('activate', () => this._extension.openAttributionLink());
-        this.menu.addMenuItem(openInfo);
-
-        this._archiveSection = new PopupMenu.PopupSubMenuMenuItem(_('Archive'));
-        this.menu.addMenuItem(this._archiveSection);
-        this._archiveEmpty = new PopupMenu.PopupMenuItem(_('No archive yet'), {reactive: false});
-        this._archiveEmpty.label.add_style_class_name('dim-label');
-        this._archiveSection.menu.addMenuItem(this._archiveEmpty);
+        // One row per enabled source, filled by the extension.
+        this._archiveContainer = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._archiveBox = new St.BoxLayout({vertical: true, x_expand: true});
+        this._archiveBox.style = `spacing: ${ARCHIVE_GRID_SPACING}px;`;
+        this._archiveContainer.add_child(this._archiveBox);
+        this.menu.addMenuItem(this._archiveContainer);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -248,6 +313,29 @@ class Indicator extends PanelMenu.Button {
         this._statusItem.label.text = busy ? _('Updating…') : '';
     }
 
+    // Swap the hero preview to a new path. Falls back to the placeholder
+    // icon if the path is empty or the file is missing (e.g. pruned).
+    setHero(path) {
+        if (this._heroImage) {
+            this._heroBox.remove_child(this._heroImage);
+            this._heroImage = null;
+        }
+        if (path && GLib.file_test(path, GLib.FileTest.EXISTS)) {
+            const uri = Gio.File.new_for_path(path).get_uri();
+            this._heroImage = new St.Widget({
+                style: `background-image: url("${uri}");`
+                    + ` background-size: cover; background-position: center;`
+                    + ` border-radius: 8px;`,
+                x_expand: true,
+                y_expand: true,
+            });
+            this._heroBox.add_child(this._heroImage);
+            this._heroPlaceholder.visible = false;
+        } else {
+            this._heroPlaceholder.visible = true;
+        }
+    }
+
     // metadata: {title, attribution, license, sourceName, date}
     setMetadata({title, attribution, license, sourceName, date}) {
         this._titleItem.label.text = title || _('Daily Canvas');
@@ -258,116 +346,173 @@ class Indicator extends PanelMenu.Button {
         this._attributionItem.label.text = parts.join(' · ');
 
         const base = date ? _('Last update: %s').format(date) : '';
-        const pinned = this._pinSwitch?.state ? _('Pinned') : '';
+        const pinned = this._pinButton?.checked ? _('Pinned') : '';
         this._statusItem.label.text = [base, pinned].filter(s => s).join(' · ');
     }
 
     setPinned(pinned) {
-        if (this._pinSwitch.state !== pinned)
-            this._pinSwitch.setToggleState(pinned);
+        if (this._pinButton.checked !== pinned)
+            this._pinButton.checked = pinned;
+        this._pinButton.child.icon_name = pinned ? 'starred-symbolic' : 'non-starred-symbolic';
     }
 
-    setArchive(entries, onActivate, onActivateAndPin) {
-        this._archiveSection.menu.removeAll();
-        if (!entries?.length) {
-            const empty = new PopupMenu.PopupMenuItem(_('No archive yet'), {reactive: false});
-            empty.label.add_style_class_name('dim-label');
-            this._archiveSection.menu.addMenuItem(empty);
+    setArchive(entries, onActivate, onActivateAndPin, currentPath = '', activeSourceId = '', enabledOrder = []) {
+        this._archiveBox.destroy_all_children();
+
+        // Group entries by source; sort newest-first within each group so
+        // the leftmost thumb on each row is the most recent.
+        const bySource = new Map();
+        for (const e of entries || []) {
+            if (!bySource.has(e.source))
+                bySource.set(e.source, []);
+            bySource.get(e.source).push(e);
+        }
+        for (const list of bySource.values()) {
+            list.sort((a, b) => {
+                // cachedAt (epoch seconds) is the precise recency stamp
+                // written by refresh(); equal values fall back to YYYYMMDD
+                // startdate. Without cachedAt every local pick collides on
+                // today's date and the row order is meaningless.
+                const ka = a.cachedAt ?? 0;
+                const kb = b.cachedAt ?? 0;
+                if (kb !== ka)
+                    return kb - ka;
+                return (b.startdate || '').localeCompare(a.startdate || '');
+            });
+        }
+
+        // Render rows in enabled-sources order so a freshly-toggled source
+        // appears immediately (with an empty placeholder) instead of waiting
+        // for its first fetch to slot it into the cache.
+        const order = enabledOrder.length ? enabledOrder : [...bySource.keys()];
+        if (!order.length) {
+            const empty = new St.Label({
+                text: _('No sources enabled'),
+                style_class: 'dim-label',
+                style: 'padding: 6px;',
+            });
+            this._archiveBox.add_child(empty);
             return;
         }
 
-        const container = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        const grid = new St.BoxLayout({vertical: true, x_expand: true});
-        grid.style = `spacing: ${ARCHIVE_GRID_SPACING}px;`;
-        container.add_child(grid);
-        this._archiveSection.menu.addMenuItem(container);
+        for (const sourceId of order) {
+            const sourceEntries = (bySource.get(sourceId) || []).slice(0, ARCHIVE_PER_SOURCE);
+            const isActive = sourceId === activeSourceId;
+            const sourceMeta = getSource(sourceId);
+            const sourceName = sourceMeta?.name || sourceId;
 
-        let row;
-        entries.forEach((entry, i) => {
-            if (i % ARCHIVE_COLUMNS === 0) {
-                row = new St.BoxLayout({vertical: false});
-                row.style = `spacing: ${ARCHIVE_GRID_SPACING}px;`;
-                grid.add_child(row);
+            // Tinted background + bolder header on the row whose source is
+            // today's wallpaper pick. Orthogonal to the per-thumb "current
+            // wallpaper" ring below.
+            const rowGroup = new St.BoxLayout({
+                vertical: true,
+                x_expand: true,
+                style: isActive
+                    ? 'padding: 6px; border-radius: 6px; background-color: rgba(120, 174, 237, 0.18);'
+                    : 'padding: 6px;',
+            });
+
+            const headerLabel = new St.Label({
+                text: isActive ? `${sourceName} · ${_('today')}` : sourceName,
+                style: isActive
+                    ? 'font-weight: 700; font-size: 0.9em; padding-bottom: 4px;'
+                    : 'font-weight: 600; font-size: 0.9em; padding-bottom: 4px; opacity: 0.85;',
+            });
+            rowGroup.add_child(headerLabel);
+
+            const row = new St.BoxLayout({vertical: false});
+            row.style = `spacing: ${ARCHIVE_GRID_SPACING}px;`;
+
+            if (!sourceEntries.length) {
+                const placeholder = new St.Label({
+                    text: _('No images yet'),
+                    style_class: 'dim-label',
+                    style: 'padding: 4px 0;',
+                });
+                row.add_child(placeholder);
             }
 
-            const button = new St.Button({
-                style_class: 'button',
-                style: 'padding: 0; border-radius: 4px;',
-                x_expand: false,
-                can_focus: true,
-                // Listen for primary AND secondary clicks; primary applies,
-                // secondary applies + pins (decided in the clicked handler).
-                button_mask: St.ButtonMask.ONE | St.ButtonMask.THREE,
-            });
-            const dateLabel = entry.startdate
-                ? `${entry.startdate.slice(0, 4)}-${entry.startdate.slice(4, 6)}-${entry.startdate.slice(6, 8)}`
-                : '';
-            const sourceMeta = getSource(entry.source);
-            const sourceLabel = sourceMeta?.name || entry.source || '';
-            const tooltipBase = [sourceLabel, dateLabel, entry.title || ''].filter(s => s).join(' — ');
-            const tooltip = tooltipBase
-                ? `${tooltipBase} (${_('right-click to pin')})`
-                : _('right-click to pin');
-            button.set_accessible_name(tooltip);
+            for (const entry of sourceEntries) {
+                // Ring the active archive entry so the live wallpaper is
+                // identifiable in the grid (matters when the user has pinned
+                // an older entry — the hero shows it but the grid otherwise
+                // has no marker for which thumb is current).
+                const isCurrent = !!currentPath && entry.path === currentPath;
+                const buttonStyle = isCurrent
+                    ? 'padding: 0; border-radius: 4px; box-shadow: 0 0 0 2px rgba(120, 174, 237, 0.95);'
+                    : 'padding: 0; border-radius: 4px;';
+                const button = new St.Button({
+                    style_class: 'button',
+                    style: buttonStyle,
+                    x_expand: false,
+                    can_focus: true,
+                    // Listen for primary AND secondary clicks; primary applies,
+                    // secondary applies + pins (decided in the clicked handler).
+                    button_mask: St.ButtonMask.ONE | St.ButtonMask.THREE,
+                });
+                const dateLabel = entry.startdate
+                    ? `${entry.startdate.slice(0, 4)}-${entry.startdate.slice(4, 6)}-${entry.startdate.slice(6, 8)}`
+                    : '';
+                const tooltipBase = [dateLabel, entry.title || ''].filter(s => s).join(' — ');
+                const tooltip = tooltipBase
+                    ? `${tooltipBase} (${_('right-click to pin')})`
+                    : _('right-click to pin');
+                button.set_accessible_name(tooltip);
 
-            const thumb = new St.Widget({
-                width: THUMB_WIDTH,
-                height: THUMB_HEIGHT,
-                layout_manager: new Clutter.BinLayout(),
-                style: 'border-radius: 4px; background-color: rgba(255,255,255,0.06);',
-            });
-            if (entry.thumbPath && GLib.file_test(entry.thumbPath, GLib.FileTest.EXISTS)) {
-                thumb.add_child(new St.Icon({
-                    gicon: new Gio.FileIcon({file: Gio.File.new_for_path(entry.thumbPath)}),
-                    icon_size: THUMB_WIDTH,
+                const thumb = new St.Widget({
                     width: THUMB_WIDTH,
                     height: THUMB_HEIGHT,
-                    style: 'border-radius: 4px;',
-                    x_expand: true,
-                    y_expand: true,
-                }));
-            } else {
-                thumb.add_child(new St.Icon({
-                    icon_name: 'image-loading-symbolic',
-                    icon_size: 24,
-                    style_class: 'dim-label',
-                    x_align: Clutter.ActorAlign.CENTER,
-                    y_align: Clutter.ActorAlign.CENTER,
-                    x_expand: true,
-                    y_expand: true,
-                }));
-            }
-            // Source badge in the bottom-right so the union grid is legible
-            // across providers. Uses BinLayout so the icon underneath fills
-            // the thumb and the label sits on top.
-            const badgeText = _badgeFor(entry.source);
-            if (badgeText) {
-                const badge = new St.Label({
-                    text: badgeText,
-                    style: 'background-color: rgba(0,0,0,0.65); color: white;'
-                        + ' padding: 1px 5px; border-radius: 3px; margin: 4px;'
-                        + ' font-size: 8pt; font-weight: 600;',
-                    x_align: Clutter.ActorAlign.END,
-                    y_align: Clutter.ActorAlign.END,
-                    x_expand: true,
-                    y_expand: true,
+                    layout_manager: new Clutter.BinLayout(),
+                    style: 'border-radius: 4px; background-color: rgba(255,255,255,0.06);',
                 });
-                thumb.add_child(badge);
+                // Prefer the small thumbnail; fall back to the full image
+                // when the thumb URL failed to download (silent partial-fail
+                // mode — the alternative is leaving a permanent placeholder).
+                let imagePath = '';
+                if (entry.thumbPath && GLib.file_test(entry.thumbPath, GLib.FileTest.EXISTS))
+                    imagePath = entry.thumbPath;
+                else if (entry.path && GLib.file_test(entry.path, GLib.FileTest.EXISTS))
+                    imagePath = entry.path;
+                if (imagePath) {
+                    const uri = Gio.File.new_for_path(imagePath).get_uri();
+                    thumb.add_child(new St.Widget({
+                        width: THUMB_WIDTH,
+                        height: THUMB_HEIGHT,
+                        style: `background-image: url("${uri}");`
+                            + ` background-size: cover; background-position: center;`
+                            + ` border-radius: 4px;`,
+                        x_expand: true,
+                        y_expand: true,
+                    }));
+                } else {
+                    thumb.add_child(new St.Icon({
+                        icon_name: 'image-loading-symbolic',
+                        icon_size: 24,
+                        style_class: 'dim-label',
+                        x_align: Clutter.ActorAlign.CENTER,
+                        y_align: Clutter.ActorAlign.CENTER,
+                        x_expand: true,
+                        y_expand: true,
+                    }));
+                }
+                button.set_child(thumb);
+                button.connect('clicked', (_btn, mouseButton) => {
+                    // St.Button's `clicked` passes the mouse-button integer as
+                    // its second arg (1 = primary, 3 = secondary). Anything
+                    // other than secondary applies as before; secondary
+                    // applies + pins.
+                    if (mouseButton === Clutter.BUTTON_SECONDARY)
+                        onActivateAndPin(entry);
+                    else
+                        onActivate(entry);
+                    this.menu.close();
+                });
+                row.add_child(button);
             }
-            button.set_child(thumb);
-            button.connect('clicked', (_btn, mouseButton) => {
-                // St.Button's `clicked` passes the mouse-button integer as
-                // its second arg (1 = primary, 3 = secondary). Anything
-                // other than secondary applies as before; secondary
-                // applies + pins.
-                if (mouseButton === Clutter.BUTTON_SECONDARY)
-                    onActivateAndPin(entry);
-                else
-                    onActivate(entry);
-                this.menu.close();
-            });
-            row.add_child(button);
-        });
+
+            rowGroup.add_child(row);
+            this._archiveBox.add_child(rowGroup);
+        }
     }
 });
 
@@ -407,8 +552,13 @@ export default class DailyCanvasExtension extends Extension {
     //     image isn't deleted out from under the live wallpaper;
     //   - silently ignore enumeration / unlink failures — best-effort cleanup.
     _pruneOldImages(dir, thumbDir, cache) {
+        // Cutoff must match the date-prefix `_safeFilename` puts on disk
+        // (startdate → fetchedAt). Using fetchedAt-first here makes the cutoff
+        // collapse to today on every refresh, which then deletes every file
+        // whose filename carries a real photo date — wiping the thumbs the
+        // backfill just wrote a few lines above.
         const dates = cache
-            .map(e => e.fetchedAt || e.startdate)
+            .map(e => e.startdate || e.fetchedAt)
             .filter(s => /^\d{8}$/.test(s));
         if (!dates.length)
             return;
@@ -648,17 +798,19 @@ export default class DailyCanvasExtension extends Extension {
     _restoreIndicatorState() {
         this._indicator.setPinned(this._settings.get_boolean('pinned'));
         this._indicator.setMetadata(this._currentDisplayMetadata());
-        try {
-            const cached = JSON.parse(this._settings.get_string('archive-cache'));
-            if (Array.isArray(cached) && cached.length) {
-                this._indicator.setArchive(
-                    cached,
-                    entry => this._applyArchiveEntry(entry),
-                    entry => this._applyArchiveEntryAndPin(entry));
-            }
-        } catch (_e) {
-            // ignore malformed cache
-        }
+        this._indicator.setHero(this._currentDisplayPath());
+        // Always render: the row-per-source layout shows enabled sources
+        // even with an empty cache, so the user sees what's configured.
+        this._renderArchive(this._readArchiveCache());
+    }
+
+    // Resolve the path of whatever the indicator should treat as "current"
+    // — pinned snapshot wins, otherwise the live wallpaper. Used by the
+    // hero preview and the active-entry ring in the archive grid.
+    _currentDisplayPath() {
+        const pinned = this._settings.get_boolean('pinned');
+        const key = pinned ? 'pinned-image-path' : 'last-image-path';
+        return this._settings.get_string(key);
     }
 
     // Toggle pin state. When pinning, snapshot the live image into the
@@ -673,6 +825,8 @@ export default class DailyCanvasExtension extends Extension {
         else
             this._clearPinnedSnapshot();
         this._indicator?.setMetadata(this._currentDisplayMetadata());
+        this._indicator?.setHero(this._currentDisplayPath());
+        this._renderArchive(this._readArchiveCache());
         if (!pinned)
             this.refresh(true);
     }
@@ -755,26 +909,75 @@ export default class DailyCanvasExtension extends Extension {
         return key ? this._settings.get_string(key) : '';
     }
 
-    // Pick today's source from enabled-sources via daily-cycle-cursor. Day
-    // rollover (today's date != last-update-date with a non-empty last
-    // update) advances the cursor by one before picking, so each new day
-    // moves to the next enabled source.
-    _selectTodaySource() {
+    // Source whose image is today's wallpaper — used to highlight that row
+    // in the menu. This is the random non-Bing pick when one exists; Bing is
+    // implicitly always-today and gets no distinct highlight.
+    _activeSourceId() {
         const enabled = this._settings.get_strv('enabled-sources');
-        const resolved = resolveEnabled(enabled);
-        if (!resolved.length)
+        if (!enabled.length)
+            return '';
+        const stored = this._settings.get_string('today-other-source');
+        if (stored && enabled.includes(stored))
+            return stored;
+        // Fallback: only Bing enabled, or no pick yet — point at the live
+        // image's source so the row with the wallpaper still highlights.
+        return this._settings.get_string('last-image-source')
+            || (enabled.includes('bing') ? 'bing' : enabled[0]);
+    }
+
+    // Single chokepoint for pushing an archive snapshot into the indicator
+    // so all six call sites stay in lockstep on the parameter set the row-
+    // per-source renderer needs.
+    _renderArchive(cache) {
+        if (!this._indicator)
+            return;
+        this._indicator.setArchive(
+            cache,
+            entry => this._applyArchiveEntry(entry),
+            entry => this._applyArchiveEntryAndPin(entry),
+            this._currentDisplayPath(),
+            this._activeSourceId(),
+            this._settings.get_strv('enabled-sources'),
+        );
+    }
+
+    // Pick today's sources. Bing — when enabled — is always pulled because its
+    // daily image is curated for today. A second enabled source is chosen at
+    // random and becomes the wallpaper; the random pick is persisted so it
+    // stays stable through the day's scheduled refreshes, and re-rolled on
+    // day rollover or on a forced refresh.
+    //
+    // Returns {bing, picked} where:
+    //   - picked: the source whose image becomes today's wallpaper
+    //   - bing:   Bing source object if enabled AND distinct from picked, so
+    //             refresh() also fetches it for the cache; null otherwise
+    // Returns null when no sources are enabled at all.
+    _selectTodaySources(force = false) {
+        const enabled = resolveEnabled(this._settings.get_strv('enabled-sources'));
+        if (!enabled.length)
             return null;
+
+        const bing = enabled.find(s => s.id === 'bing') || null;
+        const others = enabled.filter(s => s.id !== 'bing');
+
+        // Only Bing enabled — it's the wallpaper, no separate fetch.
+        if (!others.length)
+            return {bing: null, picked: bing};
 
         const today = this._todayString();
         const lastUpdate = this._settings.get_string('last-update-date');
-        if (lastUpdate && lastUpdate !== today) {
-            const cur = this._settings.get_int('daily-cycle-cursor');
-            this._settings.set_int('daily-cycle-cursor', cur + 1);
+        const dayChanged = lastUpdate !== today;
+        let pickedId = this._settings.get_string('today-other-source');
+
+        // Re-roll on day change, forced refresh, or when the stored pick is
+        // no longer enabled (user toggled it off, or first run).
+        if (force || dayChanged || !others.some(s => s.id === pickedId)) {
+            pickedId = others[Math.floor(Math.random() * others.length)].id;
+            this._settings.set_string('today-other-source', pickedId);
         }
-        const cursor = this._settings.get_int('daily-cycle-cursor');
-        // Modulo can be negative for negative cursors; normalise.
-        const idx = ((cursor % resolved.length) + resolved.length) % resolved.length;
-        return resolved[idx];
+        const picked = others.find(s => s.id === pickedId) || others[0];
+
+        return {bing, picked};
     }
 
     // Persist successful fetch timestamp so Skip-to-next can rate-limit.
@@ -787,6 +990,48 @@ export default class DailyCanvasExtension extends Extension {
         }
         map[sourceId] = Math.floor(Date.now() / 1000);
         this._settings.set_string('source-last-fetched', JSON.stringify(map));
+    }
+
+    // Fetch one source's available entries, path them into the download dir,
+    // pre-filter on resolution, and stamp the survivors with cachedAt so the
+    // archive grid can sort newest-first. Returns null when the source has no
+    // matching candidates; throws on outright network/API failure (caller is
+    // responsible for deciding whether that's fatal).
+    async _pullSource(source, dir, thumbDir, dims, count, nowEpoch) {
+        const args = {
+            apiKey: this._apiKeyFor(source.id),
+            resolution: this._settings.get_string('resolution'),
+            market: this._settings.get_string('bing-market'),
+            localFolder: this._settings.get_string('local-folder'),
+            count,
+            session: this._session,
+            signal: this._cancellable,
+        };
+        const rawEntries = await this._withRetry(() => source.fetchAvailable(args));
+        this._markSourceFetched(source.id);
+        log(`[daily-canvas] ${source.id}: ${rawEntries.length} entries returned`);
+
+        // Path each entry against the local download dir using a source-
+        // prefixed filename. The prefix lets the disable-source purge identify
+        // a file's origin from its name alone. Providers may pre-populate
+        // path/thumbPath when their entries already live on disk (e.g. local-
+        // folder) — in that case we preserve those paths so we never copy or
+        // rewrite files outside our managed download dir.
+        const sized = rawEntries.map(e => ({
+            ...e,
+            path: e.path || GLib.build_filenamev([dir, this._safeFilename(e, e.url)]),
+            thumbPath: e.thumbPath || GLib.build_filenamev([thumbDir, this._safeFilename(e, e.thumbUrl)]),
+        }));
+
+        const candidates = sized.filter(e => matchesResolution(e, dims.width, dims.height));
+        if (!candidates.length)
+            return null;
+
+        const entries = candidates.slice(0, ARCHIVE_PER_SOURCE).map(e => ({
+            ...e,
+            cachedAt: nowEpoch,
+        }));
+        return {candidates, entries};
     }
 
     // `force` skips the "already-have-today's-image" short-circuit. Used by
@@ -808,8 +1053,8 @@ export default class DailyCanvasExtension extends Extension {
             const haveCurrent = this._settings.get_string('last-update-date') === today
                 && GLib.file_test(this._settings.get_string('last-image-path'), GLib.FileTest.EXISTS);
 
-            const source = this._selectTodaySource();
-            if (!source) {
+            const sel = this._selectTodaySources(force);
+            if (!sel) {
                 log('[daily-canvas] refresh: no enabled sources, nothing to fetch');
                 return;
             }
@@ -819,71 +1064,92 @@ export default class DailyCanvasExtension extends Extension {
             const thumbDir = GLib.build_filenamev([dir, 'thumbs']);
             GLib.mkdir_with_parents(thumbDir, 0o755);
 
+            const dims = resolutionDims(this._settings.get_string('resolution'));
             const archiveDays = this._settings.get_int('archive-days');
-            const args = {
-                apiKey: this._apiKeyFor(source.id),
-                resolution: this._settings.get_string('resolution'),
-                market: this._settings.get_string('bing-market'),
-                count: archiveDays,
-                session: this._session,
-                signal: this._cancellable,
-            };
+            const nowEpoch = Math.floor(Date.now() / 1000);
 
-            const rawEntries = await this._withRetry(() => source.fetchAvailable(args));
-            this._markSourceFetched(source.id);
-            log(`[daily-canvas] ${source.id}: ${rawEntries.length} entries returned`);
-
-            // Path each entry against the local download dir using a
-            // source-prefixed filename. The prefix lets the disable-source
-            // purge (task 7) identify a file's origin from its name alone.
-            const sized = rawEntries.map(e => ({
-                ...e,
-                path: GLib.build_filenamev([dir, this._safeFilename(e, e.url)]),
-                thumbPath: GLib.build_filenamev([thumbDir, this._safeFilename(e, e.thumbUrl)]),
-            }));
-
-            // Pre-filter on declared dims. Entries with unknown dims (APOD)
-            // pass; we'll re-check after probing the downloaded JPEG.
-            const dims = resolutionDims(args.resolution);
-            const candidates = sized.filter(e => matchesResolution(e, dims.width, dims.height));
-            if (candidates.length === 0) {
-                log(`[daily-canvas] ${source.id}: no entries matched ${args.resolution}; keeping current wallpaper`);
+            // Fetch the wallpaper-bearing source first; if it fails outright,
+            // bail before touching state. Bing (when present and distinct) is
+            // a best-effort cache-only fetch — its failure must not stop the
+            // wallpaper rotation.
+            const pickedBatch = await this._pullSource(
+                sel.picked, dir, thumbDir, dims, archiveDays, nowEpoch);
+            if (!pickedBatch) {
+                log(`[daily-canvas] ${sel.picked.id}: no usable entries; keeping current wallpaper`);
                 return;
             }
 
-            // Download missing thumbs for ALL candidates in parallel — the
-            // archive grid wants every entry visible. allSettled (not all)
-            // so a single bad URL doesn't kill the rest of the archive.
-            await Promise.allSettled(candidates.map(e => {
+            // Apply unless pinned, or we already have today's image and the
+            // user didn't force-refresh. We download today's image first;
+            // archive thumbs are backfilled below across the whole cache so
+            // cross-source entries don't get stuck on placeholders.
+            const pinned = this._settings.get_boolean('pinned');
+            let applied = pickedBatch.entries[0];
+            if (!pinned && (force || !haveCurrent)) {
+                applied = await this._fetchAndVerifyEntry(pickedBatch.candidates, dims);
+                if (!applied) {
+                    log(`[daily-canvas] ${sel.picked.id}: every candidate failed dim probe; keeping current wallpaper`);
+                    return;
+                }
+                this._applyEntry(applied);
+            }
+
+            // Best-effort Bing companion fetch — its result feeds the cache
+            // (so the Bing row stays current) but never affects the wallpaper.
+            let bingBatch = null;
+            if (sel.bing) {
+                try {
+                    bingBatch = await this._pullSource(
+                        sel.bing, dir, thumbDir, dims, archiveDays, nowEpoch);
+                } catch (e) {
+                    log(`[daily-canvas] bing companion fetch failed: ${e.message ?? e}`);
+                }
+            }
+
+            // Build new archive cache: today's fresh picks (picked + bing)
+            // lead, deduped against previous cache by (source, sourceId) so a
+            // re-pick refreshes the slot rather than stacking dupes or wiping
+            // history. cachedAt is the precise sort key the menu uses to
+            // order rows newest-first within each source.
+            const todayBatch = [
+                ...pickedBatch.entries,
+                ...(bingBatch?.entries ?? []),
+            ];
+            const previousCache = this._readArchiveCache();
+            const seen = new Set(todayBatch.map(e => `${e.source}|${e.sourceId}`));
+            const perSourceCounts = new Map();
+            for (const e of todayBatch)
+                perSourceCounts.set(e.source, (perSourceCounts.get(e.source) || 0) + 1);
+            const carryover = [];
+            for (const e of previousCache) {
+                const key = `${e.source}|${e.sourceId}`;
+                if (seen.has(key))
+                    continue;
+                seen.add(key);
+                const n = perSourceCounts.get(e.source) || 0;
+                if (n >= ARCHIVE_PER_SOURCE)
+                    continue;
+                perSourceCounts.set(e.source, n + 1);
+                carryover.push(e);
+            }
+            const newCache = [...todayBatch, ...carryover];
+            this._settings.set_string('archive-cache', JSON.stringify(newCache));
+
+            // Download missing thumbs for the WHOLE cache, not just today's
+            // candidates. Entries from other sources keep stale thumbPaths
+            // pointing at files that may have failed initial download or
+            // been pruned — a Bing-day refresh should still backfill the
+            // Wikimedia thumb that 404'd last week. allSettled so one bad
+            // URL doesn't kill the rest of the archive grid.
+            await Promise.allSettled(newCache.map(e => {
+                if (!e.thumbUrl || !e.thumbPath)
+                    return Promise.resolve();
                 if (GLib.file_test(e.thumbPath, GLib.FileTest.EXISTS))
                     return Promise.resolve();
                 return this._downloadImage(e.thumbUrl, e.thumbPath).catch(err => {
                     log(`[daily-canvas] thumb download failed for ${e.thumbUrl}: ${err.message}`);
                 });
             }));
-
-            // Pick today's image: first candidate. Apply unless pinned and
-            // force not set, or we already have today's image and the user
-            // didn't ask for a forced refresh.
-            const pinned = this._settings.get_boolean('pinned');
-            let applied = candidates[0];
-            if (!pinned && (force || !haveCurrent)) {
-                applied = await this._fetchAndVerifyEntry(candidates, dims);
-                if (!applied) {
-                    log(`[daily-canvas] ${source.id}: every candidate failed dim probe; keeping current wallpaper`);
-                    return;
-                }
-                this._applyEntry(applied);
-            }
-
-            // Build new archive cache: union with cached entries from OTHER
-            // sources (so rotation across sources accumulates a mixed
-            // history). The fresh batch goes first so today's pick is
-            // visible at the top of the grid; trim to archive-days.
-            const previousCache = this._readArchiveCache();
-            const otherSourceEntries = previousCache.filter(e => e.source !== source.id);
-            const newCache = [...candidates, ...otherSourceEntries].slice(0, archiveDays);
-            this._settings.set_string('archive-cache', JSON.stringify(newCache));
 
             // Notify only when we actually swapped to a different image
             // (skips first run, where previousTitle is empty, and skips
@@ -897,10 +1163,8 @@ export default class DailyCanvasExtension extends Extension {
             }
 
             this._indicator?.setMetadata(this._currentDisplayMetadata());
-            this._indicator?.setArchive(
-                newCache,
-                entry => this._applyArchiveEntry(entry),
-                entry => this._applyArchiveEntryAndPin(entry));
+            this._indicator?.setHero(this._currentDisplayPath());
+            this._renderArchive(newCache);
 
             this._pruneOldImages(dir, thumbDir, newCache);
             this._enforceDiskCap(dir);
@@ -980,9 +1244,22 @@ export default class DailyCanvasExtension extends Extension {
             this._settings.get_string('last-image-path'),
             this._settings.get_string('pinned-image-path'),
         ].filter(p => p));
+        // Only delete files we actually own. Two layers of defense:
+        //   - Source declares `ownsFiles: false` (local-folder) → never touch.
+        //   - Path must live under our download dir; guards against an entry
+        //     whose source got removed entirely between writes (no descriptor
+        //     left to consult), and against any future source that forgets
+        //     the flag.
+        const downloadDir = this._resolveDownloadDir();
+        const ownedPrefix = downloadDir.endsWith('/') ? downloadDir : `${downloadDir}/`;
         for (const e of purged) {
+            const sourceMeta = getSource(e.source);
+            if (sourceMeta && sourceMeta.ownsFiles === false)
+                continue;
             for (const p of [e.path, e.thumbPath]) {
                 if (!p || protectedPaths.has(p))
+                    continue;
+                if (!p.startsWith(ownedPrefix))
                     continue;
                 try {
                     Gio.File.new_for_path(p).delete(null);
@@ -1000,10 +1277,7 @@ export default class DailyCanvasExtension extends Extension {
             this.refresh(true);
         } else {
             // Otherwise just update the archive grid in place.
-            this._indicator?.setArchive(
-                survivors,
-                entry => this._applyArchiveEntry(entry),
-                entry => this._applyArchiveEntryAndPin(entry));
+            this._renderArchive(survivors);
         }
     }
 
@@ -1072,6 +1346,8 @@ export default class DailyCanvasExtension extends Extension {
             }
             this._applyEntry(entry);
             this._indicator?.setMetadata(this._currentDisplayMetadata());
+            this._indicator?.setHero(this._currentDisplayPath());
+            this._renderArchive(this._readArchiveCache());
         } catch (e) {
             logError(e, '[daily-canvas] archive apply failed');
             Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
@@ -1098,6 +1374,8 @@ export default class DailyCanvasExtension extends Extension {
         this._settings.set_string('pinned-image-startdate', entry.startdate || '');
         this._indicator?.setPinned(true);
         this._indicator?.setMetadata(this._currentDisplayMetadata());
+        this._indicator?.setHero(this._currentDisplayPath());
+        this._renderArchive(this._readArchiveCache());
     }
 
     _todayString() {
@@ -1162,7 +1440,10 @@ export default class DailyCanvasExtension extends Extension {
                 return GLib.SOURCE_REMOVE;
             });
             if (this._cancellable) {
-                cancelHandlerId = this._cancellable.connect('cancelled', () => {
+                // Gio.Cancellable.connect takes only the callback in GJS;
+                // passing a signal name as the first arg trips a runtime
+                // warning and silently breaks the cancellation hookup.
+                cancelHandlerId = this._cancellable.connect(() => {
                     cleanup();
                     reject(new Error('cancelled'));
                 });

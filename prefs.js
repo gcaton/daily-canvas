@@ -6,6 +6,7 @@
 // GSettings keys.
 
 import Adw from 'gi://Adw';
+import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
@@ -39,14 +40,21 @@ const MARKETS = [
 // flat constant so prefs.js doesn't have to import the source modules — it
 // runs in a separate process.
 const SOURCE_DEFS = [
-    {id: 'bing',      name: 'Bing',                apiKeyKey: null,                 keyHelp: ''},
+    {id: 'bing',      name: 'Bing',                apiKeyKey: null,                 keyHelp: '', signupUrl: null},
     {id: 'apod',      name: 'NASA APOD',           apiKeyKey: 'nasa-api-key',
-        keyHelp: 'Optional. Without a key, falls back to DEMO_KEY (heavily rate-limited). Get a free key at https://api.nasa.gov.'},
+        keyHelp: 'Optional. Without a key, falls back to DEMO_KEY (heavily rate-limited). Get a free key at https://api.nasa.gov.',
+        signupUrl: 'https://api.nasa.gov'},
     {id: 'unsplash',  name: 'Unsplash',            apiKeyKey: 'unsplash-api-key',
-        keyHelp: 'Required. Create an application at https://unsplash.com/developers and paste the Access Key here.'},
+        keyHelp: 'Required. Create an application at https://unsplash.com/developers and paste the Access Key here.',
+        signupUrl: 'https://unsplash.com/developers'},
     {id: 'pexels',    name: 'Pexels',              apiKeyKey: 'pexels-api-key',
-        keyHelp: 'Required. Get a free key at https://www.pexels.com/api/.'},
-    {id: 'wikimedia', name: 'Wikimedia Commons',   apiKeyKey: null,                 keyHelp: ''},
+        keyHelp: 'Required. Get a free key at https://www.pexels.com/api/.',
+        signupUrl: 'https://www.pexels.com/api/'},
+    {id: 'wikimedia', name: 'Wikimedia Commons',   apiKeyKey: null,                 keyHelp: '', signupUrl: null},
+    {id: 'local',     name: 'Local folder',        apiKeyKey: null,                 keyHelp: '', signupUrl: null,
+        folderKey: 'local-folder',
+        folderTitle: 'Local image folder',
+        folderHelp: 'Pick a folder containing images (JPEG, PNG, WebP, BMP, TIFF). When the Local source is picked as today\'s random source, an image is chosen at random from this folder.'},
 ];
 
 export default class DailyCanvasPreferences extends ExtensionPreferences {
@@ -75,20 +83,25 @@ export default class DailyCanvasPreferences extends ExtensionPreferences {
 
         const intro = new Adw.PreferencesGroup({
             title: _('Photo sources'),
-            description: _('Toggle the sources you want in the daily rotation. Each enabled day picks a different source in cycle order. Some sources require a free API key.'),
+            description: _('Toggle the sources you want. Bing is always pulled when enabled (its image changes daily); one other enabled source is chosen at random each day to be the wallpaper. Some sources require a free API key.'),
         });
         page.add(intro);
 
         for (const def of SOURCE_DEFS)
-            this._addSourceRow(intro, settings, def);
+            this._addSourceRow(intro, settings, def, window);
     }
 
-    _addSourceRow(group, settings, def) {
+    _addSourceRow(group, settings, def, window) {
+        let subtitle;
+        if (def.apiKeyKey)
+            subtitle = _('Requires an API key (set below).');
+        else if (def.folderKey)
+            subtitle = _('Requires a local folder (set below).');
+        else
+            subtitle = _('No API key required.');
         const row = new Adw.SwitchRow({
             title: def.name,
-            subtitle: def.apiKeyKey
-                ? _('Requires an API key (set below).')
-                : _('No API key required.'),
+            subtitle,
         });
         // Two-way bind enabled-sources membership ↔ switch.
         const initiallyOn = settings.get_strv('enabled-sources').includes(def.id);
@@ -116,7 +129,89 @@ export default class DailyCanvasPreferences extends ExtensionPreferences {
             keyRow.set_show_apply_button(true);
             keyRow.connect('apply', () => settings.set_string(def.apiKeyKey, keyRow.get_text()));
             keyRow.set_tooltip_text(def.keyHelp);
+            if (def.signupUrl) {
+                // Suffix button opens the provider's API homepage in a browser
+                // so users can find or create their key without copying URLs
+                // out of the tooltip.
+                const linkButton = new Gtk.Button({
+                    icon_name: 'web-browser-symbolic',
+                    tooltip_text: _('Open %s').format(def.signupUrl),
+                    valign: Gtk.Align.CENTER,
+                    css_classes: ['flat'],
+                });
+                linkButton.connect('clicked', () => {
+                    Gtk.show_uri(window, def.signupUrl, Gdk.CURRENT_TIME);
+                });
+                keyRow.add_suffix(linkButton);
+            }
             group.add(keyRow);
+        }
+
+        if (def.folderKey) {
+            const folderRow = new Adw.ActionRow({
+                title: _(def.folderTitle),
+                tooltip_text: _(def.folderHelp),
+            });
+            const refreshSubtitle = () => {
+                const path = settings.get_string(def.folderKey);
+                folderRow.set_subtitle(path || _('Not set'));
+            };
+            refreshSubtitle();
+            this._handlerIds.push(settings.connect(`changed::${def.folderKey}`, refreshSubtitle));
+
+            const chooseButton = new Gtk.Button({
+                icon_name: 'folder-symbolic',
+                tooltip_text: _('Choose folder…'),
+                valign: Gtk.Align.CENTER,
+                css_classes: ['flat'],
+            });
+            chooseButton.connect('clicked', () => {
+                const dialog = new Gtk.FileDialog({title: _('Choose image folder')});
+                const current = settings.get_string(def.folderKey);
+                if (current) {
+                    try {
+                        dialog.set_initial_folder(Gio.File.new_for_path(current));
+                    } catch (_e) {
+                        // initial folder may not exist yet — let the dialog default
+                    }
+                }
+                dialog.select_folder(window, null, (src, res) => {
+                    let folder;
+                    try {
+                        folder = src.select_folder_finish(res);
+                    } catch (_e) {
+                        return; // user dismissed
+                    }
+                    if (folder)
+                        settings.set_string(def.folderKey, folder.get_path() || '');
+                });
+            });
+            folderRow.add_suffix(chooseButton);
+
+            const clearButton = new Gtk.Button({
+                icon_name: 'edit-clear-symbolic',
+                tooltip_text: _('Clear folder'),
+                valign: Gtk.Align.CENTER,
+                css_classes: ['flat'],
+            });
+            clearButton.connect('clicked', () => settings.set_string(def.folderKey, ''));
+            folderRow.add_suffix(clearButton);
+
+            const openButton = new Gtk.Button({
+                icon_name: 'folder-open-symbolic',
+                tooltip_text: _('Open folder'),
+                valign: Gtk.Align.CENTER,
+                css_classes: ['flat'],
+            });
+            openButton.connect('clicked', () => {
+                const path = settings.get_string(def.folderKey);
+                if (!path)
+                    return;
+                Gtk.show_uri(window, Gio.File.new_for_path(path).get_uri(), Gdk.CURRENT_TIME);
+            });
+            folderRow.add_suffix(openButton);
+
+            group.add(folderRow);
         }
     }
 
@@ -223,12 +318,70 @@ export default class DailyCanvasPreferences extends ExtensionPreferences {
         settings.bind('archive-days', archiveRow, 'value', Gio.SettingsBindFlags.DEFAULT);
         group.add(archiveRow);
 
-        const folderRow = new Adw.EntryRow({title: _('Download folder')});
-        folderRow.set_show_apply_button(true);
-        folderRow.set_text(settings.get_string('download-folder'));
-        folderRow.connect('apply', () => settings.set_string('download-folder', folderRow.get_text()));
         const defaultFolder = GLib.build_filenamev([GLib.get_user_data_dir(), 'backgrounds', 'daily-canvas']);
-        folderRow.set_tooltip_text(_('Leave empty to use %s').format(defaultFolder));
+        const resolveFolder = () => settings.get_string('download-folder') || defaultFolder;
+
+        const folderRow = new Adw.ActionRow({title: _('Download folder')});
+        const updateFolderSubtitle = () => {
+            const path = resolveFolder();
+            const isDefault = !settings.get_string('download-folder');
+            folderRow.set_subtitle(isDefault ? _('%s (default)').format(path) : path);
+        };
+        updateFolderSubtitle();
+        this._handlerIds.push(settings.connect('changed::download-folder', updateFolderSubtitle));
+
+        const chooseButton = new Gtk.Button({
+            icon_name: 'folder-symbolic',
+            tooltip_text: _('Choose folder…'),
+            valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        chooseButton.connect('clicked', () => {
+            const dialog = new Gtk.FileDialog({title: _('Choose download folder')});
+            try {
+                dialog.set_initial_folder(Gio.File.new_for_path(resolveFolder()));
+            } catch (_e) {
+                // initial folder may not exist yet — let the dialog default
+            }
+            dialog.select_folder(window, null, (src, res) => {
+                let folder;
+                try {
+                    folder = src.select_folder_finish(res);
+                } catch (_e) {
+                    return; // user dismissed
+                }
+                if (folder)
+                    settings.set_string('download-folder', folder.get_path() || '');
+            });
+        });
+        folderRow.add_suffix(chooseButton);
+
+        const resetButton = new Gtk.Button({
+            icon_name: 'edit-undo-symbolic',
+            tooltip_text: _('Reset to default location'),
+            valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        resetButton.connect('clicked', () => settings.set_string('download-folder', ''));
+        folderRow.add_suffix(resetButton);
+
+        const openButton = new Gtk.Button({
+            icon_name: 'folder-open-symbolic',
+            tooltip_text: _('Open folder'),
+            valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        openButton.connect('clicked', () => {
+            const path = resolveFolder();
+            try {
+                GLib.mkdir_with_parents(path, 0o755);
+            } catch (_e) {
+                // best-effort — show_uri surfaces failure
+            }
+            Gtk.show_uri(window, Gio.File.new_for_path(path).get_uri(), Gdk.CURRENT_TIME);
+        });
+        folderRow.add_suffix(openButton);
+
         group.add(folderRow);
     }
 

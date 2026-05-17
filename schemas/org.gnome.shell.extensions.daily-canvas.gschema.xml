@@ -9,27 +9,18 @@
         <value nick="1024x768" value="5"/>
     </enum>
 
-    <enum id="org.gnome.shell.extensions.daily-canvas.rotation-strategy">
-        <value nick="daily-cycle" value="0"/>
-    </enum>
-
     <schema id="org.gnome.shell.extensions.daily-canvas" path="/org/gnome/shell/extensions/daily-canvas/">
-        <!-- Sources the user has enabled. The order is significant: it defines the daily-cycle rotation order. -->
+        <!-- Sources the user has enabled. -->
         <key name="enabled-sources" type="as">
             <default>['bing']</default>
             <summary>Enabled photo sources</summary>
-            <description>List of source ids in rotation order. Valid ids: bing, apod, unsplash, pexels, wikimedia.</description>
+            <description>List of source ids. Valid ids: bing, apod, unsplash, pexels, wikimedia, local. Bing is always pulled when enabled; one other source is chosen at random each day.</description>
         </key>
 
-        <key name="rotation-strategy" enum="org.gnome.shell.extensions.daily-canvas.rotation-strategy">
-            <default>"daily-cycle"</default>
-            <summary>How to choose today's source from enabled-sources</summary>
-        </key>
-
-        <key name="daily-cycle-cursor" type="i">
-            <default>0</default>
-            <summary>Round-robin index into enabled-sources for today's pick</summary>
-            <description>Advanced once per day on rollover, and by Skip-to-next.</description>
+        <key name="today-other-source" type="s">
+            <default>""</default>
+            <summary>Today's randomly-picked non-Bing source id</summary>
+            <description>The source whose image was applied as today's wallpaper. Re-rolled on day rollover.</description>
         </key>
 
         <key name="resolution" enum="org.gnome.shell.extensions.daily-canvas.resolution">
@@ -60,6 +51,13 @@
             <default>""</default>
             <summary>NASA api.nasa.gov API key</summary>
             <description>Empty string falls back to DEMO_KEY (heavily rate-limited).</description>
+        </key>
+
+        <!-- Local-folder source. -->
+        <key name="local-folder" type="s">
+            <default>""</default>
+            <summary>Folder of local images for the Local source</summary>
+            <description>Absolute path to a folder containing images. When the Local source is enabled and its turn comes up in rotation, an image is picked at random from this folder. Empty string disables the source.</description>
         </key>
 
         <!-- General behaviour. -->
