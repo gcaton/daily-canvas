@@ -20,10 +20,6 @@ export function getSource(id) {
     return _byId.get(id) ?? null;
 }
 
-export function listSourceIds() {
-    return SOURCES.map(s => s.id);
-}
-
 // Resolve enabled-source ids (filtering out unknown ids defensively, e.g.
 // after a provider is removed in a future version).
 export function resolveEnabled(enabledIds) {

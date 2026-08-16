@@ -19,14 +19,14 @@ This repo uses [Conventional Commits](https://www.conventionalcommits.org/). Com
 All workflows go through the `Makefile`; `justfile` only wraps the install+toggle cycle.
 
 - `make` / `make schemas` — compile `schemas/gschemas.compiled` from the gschema XML. Required after any schema change.
-- `make install` — copy `metadata.json`, `extension.js`, `prefs.js`, `sources/*.js`, icons, and compiled schemas to `~/.local/share/gnome-shell/extensions/$(UUID)/`.
+- `make install` — copy `metadata.json`, `extension.js`, `prefs.js`, `lib/*.js`, `sources/*.js`, icons, and compiled schemas to `~/.local/share/gnome-shell/extensions/$(UUID)/`.
 - `make reinstall` — `uninstall` then `install`.
 - `make enable` / `make disable` — toggle via `gnome-extensions`.
 - `make logs` — tail `gnome-shell` from journalctl (use this to see `log()` / `logError()` output).
 - `make pack` — produce a `.shell-extension.zip` for distribution.
 - `just update` — `make install` then disable+enable the extension. **Use this on Wayland** instead of restarting the shell, since `Alt+F2` → `r` only works on X11.
 
-After editing `prefs.js`, the running shell does not need a restart — just close and reopen the prefs window. After editing `extension.js`, a source module, or the schema, run `just update`.
+After editing `prefs.js`, the running shell does not need a restart — just close and reopen the prefs window. After editing `extension.js`, a `lib/` or source module, or the schema, run `just update`.
 
 **Reload caveat:** on Wayland, `gnome-extensions disable && enable` does *not* reliably re-import the ESM module — gnome-shell can keep the cached class and only re-call `enable()`. If your edits to `extension.js` don't appear to take effect (logs still match old code, new code paths silent), you need to log out and back in (or restart gnome-shell on X11). Verify a change is loaded by changing a log message and watching `make logs`; if the old message still appears, the module is stale.
 
@@ -36,10 +36,15 @@ Two GJS entry points loaded by GNOME Shell, a per-source provider directory, and
 
 ### `extension.js` — shell-process code
 - Default export `DailyCanvasExtension extends Extension` with `enable()` / `disable()` lifecycle. `enable()` constructs the `Indicator`, registers timers, and instantiates a single `Soup.Session` plus `Gio.Cancellable`. `disable()` **must** tear all of these down — leaking a timer or session keeps code running after the extension is disabled and will get the extension flagged.
-- `Indicator` is a `PanelMenu.Button` registered via `GObject.registerClass`. It owns no state beyond UI; the extension pushes data in via `setMetadata` / `setArchive` / `setBusy`.
 - `refresh(force)` is source-agnostic: today's source is `enabled-sources[daily-cycle-cursor % len]`. Provider's `fetchAvailable` returns canonical `Entry` objects; `_matchesResolution` filters out portrait/under-spec entries; the archive cache is the union of recent fetches across all enabled sources, persisted as JSON in `archive-cache`.
 - Wallpaper is applied by writing `picture-uri` (and optionally `picture-uri-dark`, `org.gnome.desktop.screensaver/picture-uri`) on a freshly constructed `Gio.Settings` — *not* on `this._settings`. The schema this extension owns and the desktop-background schema are different objects.
 - HTTP uses `Soup.Session.send_and_read_async` wrapped in promises. The session and cancellable are passed into provider modules so `disable()` actually cancels in-flight requests.
+
+### `lib/` — shell-side modules split out of the entry point
+- `lib/indicator.js` exports `Indicator`, a `PanelMenu.Button` registered via `GObject.registerClass`. It owns no state beyond UI; the extension pushes data in via `setMetadata` / `setArchive` / `setBusy` / `setHero` / `setPinned`, and user actions are forwarded to the extension object passed to its constructor. It also exports `ARCHIVE_PER_SOURCE`, which caps both the grid width and `refresh()`'s per-source fetch.
+- `lib/accent.js` exports `pickAccent(path)` — dominant-hue extraction for the accent-colour sync. Pure GdkPixbuf; imports no toolkit, so it stays safe for either process.
+
+EGO review guidelines ask that the entry point stay small and that logic be split into modules; new shell-side subsystems belong here rather than in `extension.js`. **Any new file must be added to `make install` and `make pack` in the `Makefile`** — both copy an explicit list, so an unlisted module silently fails to import at enable time.
 
 ### `sources/` — one module per provider
 Each provider exports `{id, name, requiresApiKey, attributionRequired, archiveSupported, fetchAvailable({apiKey, resolution, market, count, signal, session}) → Entry[]}`. Adding a source means adding a file here, registering it in `sources/index.js`, and adding its id to the `enabled-sources` enum semantics in `prefs.js`. Providers must never touch GSettings directly — `extension.js` injects everything they need.

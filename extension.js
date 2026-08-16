@@ -8,43 +8,22 @@
 // flagged in review. State that needs to outlive a session is persisted via
 // GSettings; nothing else crosses the boundary to prefs.js.
 //
-// This module is source-agnostic: it owns refresh scheduling, persistence,
-// and the panel UI. Per-provider code (Bing, APOD, Unsplash, Pexels,
-// Wikimedia) lives under sources/ and is invoked through a uniform
-// fetchAvailable() interface.
+// This module is source-agnostic: it owns refresh scheduling and
+// persistence. The panel UI lives in lib/indicator.js and per-provider code
+// under sources/, invoked through a uniform fetchAvailable() interface.
 
-import Clutter from 'gi://Clutter';
-import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import GObject from 'gi://GObject';
-import Pango from 'gi://Pango';
 import Soup from 'gi://Soup';
-import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
-import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {SOURCES, getSource, resolveEnabled} from './sources/index.js';
+import {Indicator, ARCHIVE_PER_SOURCE} from './lib/indicator.js';
+import {pickAccent} from './lib/accent.js';
+import {getSource, resolveEnabled} from './sources/index.js';
 import {matchesResolution, probeJpegDimensions, resolutionDims} from './sources/common.js';
 
-const THUMB_WIDTH = 160;
-const THUMB_HEIGHT = 90;
-// Archive renders one row per enabled source, newest→oldest left-to-right,
-// capped at this many thumbs per row. Determines the menu width via
-// INFO_MAX_WIDTH below.
-const ARCHIVE_PER_SOURCE = 5;
-const ARCHIVE_GRID_SPACING = 6;
-// Title/attribution labels are pinned to the archive-grid width so a long
-// title doesn't push the menu wider than the thumbnail strip below it.
-const INFO_MAX_WIDTH = ARCHIVE_PER_SOURCE * THUMB_WIDTH + (ARCHIVE_PER_SOURCE - 1) * ARCHIVE_GRID_SPACING;
-// Hero preview at the top of the menu shows the current wallpaper as a wide
-// thumbnail. Width matches the archive grid so the menu has a consistent
-// gutter; height is just under 16:9 to keep the menu manageable in size.
-const HERO_WIDTH = INFO_MAX_WIDTH;
-const HERO_HEIGHT = 240;
 const FIRST_REFRESH_DELAY_SECONDS = 5;
 // Sources rotate per local midnight; sample a few times early in the day so
 // the new image lands soon after a source's daily publish without polling
@@ -61,460 +40,6 @@ const DISK_CACHE_BYTES = 500 * 1024 * 1024;
 // give a way to contact the operator. Other providers (Bing, APOD,
 // Unsplash, Pexels) accept this format unchanged.
 const USER_AGENT = 'daily-canvas/1.0 (+https://github.com/gcaton/gbw)';
-
-// Reference hues for GNOME's named accents (no `slate` here — it's the
-// fallback for desaturated images, not a hue).
-const ACCENTS = [
-    {name: 'red', hue: 0},
-    {name: 'orange', hue: 25},
-    {name: 'yellow', hue: 55},
-    {name: 'green', hue: 130},
-    {name: 'teal', hue: 180},
-    {name: 'blue', hue: 215},
-    {name: 'purple', hue: 280},
-    {name: 'pink', hue: 330},
-];
-// 96x96 is enough samples (~9k pixels) to be stable while keeping the
-// per-pixel JS loop under a few ms. GdkPixbuf does the downscale in C.
-const ACCENT_SAMPLE_SIZE = 96;
-
-// Vote per-pixel for the closest named accent, weighted by saturation, after
-// discarding pixels that would dominate the histogram without being
-// representative — pure black/white skies, neutral greys, and washed-out
-// pastels. If too few "colourful" pixels remain, the image is effectively
-// monochrome and we return `slate`.
-function _pickAccent(path) {
-    let pixbuf;
-    try {
-        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, ACCENT_SAMPLE_SIZE, ACCENT_SAMPLE_SIZE, true);
-    } catch (e) {
-        logError(e, '[daily-canvas] could not load image for accent extraction');
-        return null;
-    }
-    const pixels = pixbuf.get_pixels();
-    const stride = pixbuf.get_rowstride();
-    const w = pixbuf.get_width();
-    const h = pixbuf.get_height();
-    const channels = pixbuf.get_n_channels();
-
-    const buckets = new Array(ACCENTS.length).fill(0);
-    let saturatedSamples = 0;
-    let totalSamples = 0;
-
-    for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-            const i = y * stride + x * channels;
-            const r = pixels[i] / 255;
-            const g = pixels[i + 1] / 255;
-            const b = pixels[i + 2] / 255;
-            const max = Math.max(r, g, b);
-            const min = Math.min(r, g, b);
-            const l = (max + min) / 2;
-            const d = max - min;
-            totalSamples++;
-
-            // Drop near-black/near-white (clouds, shadows) and near-grey
-            // pixels — their hue is ill-defined and noisy.
-            if (l < 0.12 || l > 0.92) continue;
-            if (d < 0.12) continue;
-            const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-            if (s < 0.22) continue;
-
-            let hue;
-            if (max === r) hue = ((g - b) / d) % 6;
-            else if (max === g) hue = (b - r) / d + 2;
-            else hue = (r - g) / d + 4;
-            hue *= 60;
-            if (hue < 0) hue += 360;
-
-            let bestIdx = 0;
-            let bestDist = Infinity;
-            for (let j = 0; j < ACCENTS.length; j++) {
-                let dist = Math.abs(hue - ACCENTS[j].hue);
-                if (dist > 180) dist = 360 - dist;
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    bestIdx = j;
-                }
-            }
-            buckets[bestIdx] += s;
-            saturatedSamples++;
-        }
-    }
-
-    // <4% colourful pixels means the image is effectively monochrome — any
-    // accent we picked from such a small sample would be noise.
-    if (totalSamples === 0 || saturatedSamples / totalSamples < 0.04)
-        return 'slate';
-
-    let bestIdx = 0;
-    let bestVal = -1;
-    for (let i = 0; i < ACCENTS.length; i++) {
-        if (buckets[i] > bestVal) {
-            bestVal = buckets[i];
-            bestIdx = i;
-        }
-    }
-    return ACCENTS[bestIdx].name;
-}
-
-const Indicator = GObject.registerClass(
-class Indicator extends PanelMenu.Button {
-    _init(extension) {
-        super._init(0.0, _('Daily Canvas'));
-        this._extension = extension;
-
-        const iconFile = Gio.File.new_for_path(`${extension.path}/icons/daily-canvas-symbolic.svg`);
-        this.add_child(new St.Icon({
-            gicon: new Gio.FileIcon({file: iconFile}),
-            style_class: 'system-status-icon',
-        }));
-
-        // Hero preview: wide thumbnail of the current wallpaper at the top
-        // of the menu. Sits in a fixed-size container with a placeholder
-        // icon shown until an image lands.
-        const heroItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        this._heroBox = new St.Widget({
-            width: HERO_WIDTH,
-            height: HERO_HEIGHT,
-            style: 'background-color: rgba(255,255,255,0.06); border-radius: 8px;',
-            layout_manager: new Clutter.BinLayout(),
-            x_expand: true,
-        });
-        this._heroPlaceholder = new St.Icon({
-            icon_name: 'image-x-generic-symbolic',
-            icon_size: 48,
-            style_class: 'dim-label',
-            x_align: Clutter.ActorAlign.CENTER,
-            y_align: Clutter.ActorAlign.CENTER,
-            x_expand: true,
-            y_expand: true,
-        });
-        this._heroBox.add_child(this._heroPlaceholder);
-        heroItem.add_child(this._heroBox);
-        this.menu.addMenuItem(heroItem);
-
-        this._titleItem = new PopupMenu.PopupMenuItem(_('No wallpaper yet'), {reactive: false});
-        this._configureWrappingLabel(this._titleItem.label);
-        // Slightly heavier title for visual hierarchy against the dim
-        // attribution line beneath it.
-        this._titleItem.label.style = 'font-weight: 600;';
-        this.menu.addMenuItem(this._titleItem);
-
-        this._attributionItem = new PopupMenu.PopupMenuItem('', {reactive: false});
-        this._configureWrappingLabel(this._attributionItem.label);
-        this._attributionItem.label.add_style_class_name('dim-label');
-        this.menu.addMenuItem(this._attributionItem);
-
-        this._statusItem = new PopupMenu.PopupMenuItem('', {reactive: false});
-        this._statusItem.label.add_style_class_name('dim-label');
-        this.menu.addMenuItem(this._statusItem);
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        const toolbar = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        const toolbarColumn = new St.BoxLayout({
-            vertical: true,
-            x_expand: true,
-        });
-        const toolbarBox = new St.BoxLayout({
-            vertical: false,
-            x_expand: true,
-            x_align: Clutter.ActorAlign.CENTER,
-            style: 'spacing: 12px;',
-        });
-        this._toolbarHint = new St.Label({
-            text: '',
-            x_expand: true,
-            x_align: Clutter.ActorAlign.CENTER,
-            style: 'font-size: 0.85em; opacity: 0.7; padding-top: 4px; min-height: 1.2em;',
-        });
-        const attachHint = (btn, getText) => {
-            btn.connect('notify::hover', () => {
-                this._toolbarHint.text = btn.hover ? getText() : '';
-            });
-        };
-        const makeToolButton = (iconName, accessibleName, onClick) => {
-            const btn = new St.Button({
-                style_class: 'button',
-                style: 'padding: 6px; border-radius: 6px;',
-                can_focus: true,
-                track_hover: true,
-                child: new St.Icon({icon_name: iconName, icon_size: 16}),
-            });
-            btn.set_accessible_name(accessibleName);
-            btn.connect('clicked', () => {
-                onClick();
-            });
-            attachHint(btn, () => accessibleName);
-            return btn;
-        };
-        toolbarBox.add_child(makeToolButton('go-previous-symbolic', _('Previous image'),
-            () => this._extension.navigateArchive(-1)));
-        toolbarBox.add_child(makeToolButton('media-playlist-shuffle-symbolic', _('Random from archive'),
-            () => this._extension.randomArchiveImage()));
-        toolbarBox.add_child(makeToolButton('go-next-symbolic', _('Next image'),
-            () => this._extension.navigateArchive(1)));
-        toolbarBox.add_child(makeToolButton('document-open-symbolic', _('Open current image'),
-            () => this._extension.openCurrentImage()));
-        toolbarBox.add_child(makeToolButton('document-save-as-symbolic', _('Save copy to Pictures'),
-            () => this._extension.saveCurrentImageToPictures()));
-        toolbarBox.add_child(makeToolButton('web-browser-symbolic', _('Open source page'),
-            () => this._extension.openAttributionLink()));
-
-        this._pinButton = new St.Button({
-            style_class: 'button',
-            style: 'padding: 6px; border-radius: 6px;',
-            can_focus: true,
-            track_hover: true,
-            toggle_mode: true,
-            child: new St.Icon({icon_name: 'non-starred-symbolic', icon_size: 16}),
-        });
-        this._pinButton.set_accessible_name(_('Pin current image'));
-        this._pinButton.connect('clicked', () => {
-            this._extension.setPinned(this._pinButton.checked);
-        });
-        attachHint(this._pinButton,
-            () => this._pinButton.checked ? _('Unpin current image') : _('Pin current image'));
-        toolbarBox.add_child(this._pinButton);
-
-        toolbarBox.add_child(makeToolButton('view-refresh-symbolic', _('Refresh now'),
-            () => this._extension.refresh(true)));
-
-        toolbarColumn.add_child(toolbarBox);
-        toolbarColumn.add_child(this._toolbarHint);
-        toolbar.add_child(toolbarColumn);
-        this.menu.addMenuItem(toolbar);
-
-        // One row per enabled source, filled by the extension.
-        this._archiveContainer = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        this._archiveBox = new St.BoxLayout({vertical: true, x_expand: true});
-        this._archiveBox.style = `spacing: ${ARCHIVE_GRID_SPACING}px;`;
-        this._archiveContainer.add_child(this._archiveBox);
-        this.menu.addMenuItem(this._archiveContainer);
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        const prefs = new PopupMenu.PopupMenuItem(_('Preferences'));
-        prefs.connect('activate', () => this._extension.openPreferences());
-        this.menu.addMenuItem(prefs);
-    }
-
-    _configureWrappingLabel(label) {
-        label.set_x_expand(true);
-        label.set_width(INFO_MAX_WIDTH);
-        const ct = label.clutter_text;
-        ct.set_line_wrap(true);
-        ct.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
-        ct.set_ellipsize(Pango.EllipsizeMode.NONE);
-    }
-
-    setBusy(busy) {
-        this._statusItem.label.text = busy ? _('Updating…') : '';
-    }
-
-    // Swap the hero preview to a new path. Falls back to the placeholder
-    // icon if the path is empty or the file is missing (e.g. pruned).
-    setHero(path) {
-        if (this._heroImage) {
-            this._heroBox.remove_child(this._heroImage);
-            this._heroImage = null;
-        }
-        if (path && GLib.file_test(path, GLib.FileTest.EXISTS)) {
-            const uri = Gio.File.new_for_path(path).get_uri();
-            this._heroImage = new St.Widget({
-                style: `background-image: url("${uri}");`
-                    + ` background-size: cover; background-position: center;`
-                    + ` border-radius: 8px;`,
-                x_expand: true,
-                y_expand: true,
-            });
-            this._heroBox.add_child(this._heroImage);
-            this._heroPlaceholder.visible = false;
-        } else {
-            this._heroPlaceholder.visible = true;
-        }
-    }
-
-    // metadata: {title, attribution, license, sourceName, date}
-    setMetadata({title, attribution, license, sourceName, date}) {
-        this._titleItem.label.text = title || _('Daily Canvas');
-        const parts = [];
-        if (sourceName) parts.push(sourceName);
-        if (attribution) parts.push(attribution);
-        if (license) parts.push(license);
-        this._attributionItem.label.text = parts.join(' · ');
-
-        const base = date ? _('Last update: %s').format(date) : '';
-        const pinned = this._pinButton?.checked ? _('Pinned') : '';
-        this._statusItem.label.text = [base, pinned].filter(s => s).join(' · ');
-    }
-
-    setPinned(pinned) {
-        if (this._pinButton.checked !== pinned)
-            this._pinButton.checked = pinned;
-        this._pinButton.child.icon_name = pinned ? 'starred-symbolic' : 'non-starred-symbolic';
-    }
-
-    setArchive(entries, onActivate, onActivateAndPin, currentPath = '', activeSourceId = '', enabledOrder = []) {
-        this._archiveBox.destroy_all_children();
-
-        // Group entries by source; sort newest-first within each group so
-        // the leftmost thumb on each row is the most recent.
-        const bySource = new Map();
-        for (const e of entries || []) {
-            if (!bySource.has(e.source))
-                bySource.set(e.source, []);
-            bySource.get(e.source).push(e);
-        }
-        for (const list of bySource.values()) {
-            list.sort((a, b) => {
-                // cachedAt (epoch seconds) is the precise recency stamp
-                // written by refresh(); equal values fall back to YYYYMMDD
-                // startdate. Without cachedAt every local pick collides on
-                // today's date and the row order is meaningless.
-                const ka = a.cachedAt ?? 0;
-                const kb = b.cachedAt ?? 0;
-                if (kb !== ka)
-                    return kb - ka;
-                return (b.startdate || '').localeCompare(a.startdate || '');
-            });
-        }
-
-        // Render rows in enabled-sources order so a freshly-toggled source
-        // appears immediately (with an empty placeholder) instead of waiting
-        // for its first fetch to slot it into the cache.
-        const order = enabledOrder.length ? enabledOrder : [...bySource.keys()];
-        if (!order.length) {
-            const empty = new St.Label({
-                text: _('No sources enabled'),
-                style_class: 'dim-label',
-                style: 'padding: 6px;',
-            });
-            this._archiveBox.add_child(empty);
-            return;
-        }
-
-        for (const sourceId of order) {
-            const sourceEntries = (bySource.get(sourceId) || []).slice(0, ARCHIVE_PER_SOURCE);
-            const isActive = sourceId === activeSourceId;
-            const sourceMeta = getSource(sourceId);
-            const sourceName = sourceMeta?.name || sourceId;
-
-            // Tinted background + bolder header on the row whose source is
-            // today's wallpaper pick. Orthogonal to the per-thumb "current
-            // wallpaper" ring below.
-            const rowGroup = new St.BoxLayout({
-                vertical: true,
-                x_expand: true,
-                style: isActive
-                    ? 'padding: 6px; border-radius: 6px; background-color: rgba(120, 174, 237, 0.18);'
-                    : 'padding: 6px;',
-            });
-
-            const headerLabel = new St.Label({
-                text: isActive ? `${sourceName} · ${_('today')}` : sourceName,
-                style: isActive
-                    ? 'font-weight: 700; font-size: 0.9em; padding-bottom: 4px;'
-                    : 'font-weight: 600; font-size: 0.9em; padding-bottom: 4px; opacity: 0.85;',
-            });
-            rowGroup.add_child(headerLabel);
-
-            const row = new St.BoxLayout({vertical: false});
-            row.style = `spacing: ${ARCHIVE_GRID_SPACING}px;`;
-
-            if (!sourceEntries.length) {
-                const placeholder = new St.Label({
-                    text: _('No images yet'),
-                    style_class: 'dim-label',
-                    style: 'padding: 4px 0;',
-                });
-                row.add_child(placeholder);
-            }
-
-            for (const entry of sourceEntries) {
-                // Ring the active archive entry so the live wallpaper is
-                // identifiable in the grid (matters when the user has pinned
-                // an older entry — the hero shows it but the grid otherwise
-                // has no marker for which thumb is current).
-                const isCurrent = !!currentPath && entry.path === currentPath;
-                const buttonStyle = isCurrent
-                    ? 'padding: 0; border-radius: 4px; box-shadow: 0 0 0 2px rgba(120, 174, 237, 0.95);'
-                    : 'padding: 0; border-radius: 4px;';
-                const button = new St.Button({
-                    style_class: 'button',
-                    style: buttonStyle,
-                    x_expand: false,
-                    can_focus: true,
-                    // Listen for primary AND secondary clicks; primary applies,
-                    // secondary applies + pins (decided in the clicked handler).
-                    button_mask: St.ButtonMask.ONE | St.ButtonMask.THREE,
-                });
-                const dateLabel = entry.startdate
-                    ? `${entry.startdate.slice(0, 4)}-${entry.startdate.slice(4, 6)}-${entry.startdate.slice(6, 8)}`
-                    : '';
-                const tooltipBase = [dateLabel, entry.title || ''].filter(s => s).join(' — ');
-                const tooltip = tooltipBase
-                    ? `${tooltipBase} (${_('right-click to pin')})`
-                    : _('right-click to pin');
-                button.set_accessible_name(tooltip);
-
-                const thumb = new St.Widget({
-                    width: THUMB_WIDTH,
-                    height: THUMB_HEIGHT,
-                    layout_manager: new Clutter.BinLayout(),
-                    style: 'border-radius: 4px; background-color: rgba(255,255,255,0.06);',
-                });
-                // Prefer the small thumbnail; fall back to the full image
-                // when the thumb URL failed to download (silent partial-fail
-                // mode — the alternative is leaving a permanent placeholder).
-                let imagePath = '';
-                if (entry.thumbPath && GLib.file_test(entry.thumbPath, GLib.FileTest.EXISTS))
-                    imagePath = entry.thumbPath;
-                else if (entry.path && GLib.file_test(entry.path, GLib.FileTest.EXISTS))
-                    imagePath = entry.path;
-                if (imagePath) {
-                    const uri = Gio.File.new_for_path(imagePath).get_uri();
-                    thumb.add_child(new St.Widget({
-                        width: THUMB_WIDTH,
-                        height: THUMB_HEIGHT,
-                        style: `background-image: url("${uri}");`
-                            + ` background-size: cover; background-position: center;`
-                            + ` border-radius: 4px;`,
-                        x_expand: true,
-                        y_expand: true,
-                    }));
-                } else {
-                    thumb.add_child(new St.Icon({
-                        icon_name: 'image-loading-symbolic',
-                        icon_size: 24,
-                        style_class: 'dim-label',
-                        x_align: Clutter.ActorAlign.CENTER,
-                        y_align: Clutter.ActorAlign.CENTER,
-                        x_expand: true,
-                        y_expand: true,
-                    }));
-                }
-                button.set_child(thumb);
-                button.connect('clicked', (_btn, mouseButton) => {
-                    // St.Button's `clicked` passes the mouse-button integer as
-                    // its second arg (1 = primary, 3 = secondary). Anything
-                    // other than secondary applies as before; secondary
-                    // applies + pins.
-                    if (mouseButton === Clutter.BUTTON_SECONDARY)
-                        onActivateAndPin(entry);
-                    else
-                        onActivate(entry);
-                    this.menu.close();
-                });
-                row.add_child(button);
-            }
-
-            rowGroup.add_child(row);
-            this._archiveBox.add_child(rowGroup);
-        }
-    }
-});
 
 export default class DailyCanvasExtension extends Extension {
     enable() {
@@ -543,6 +68,50 @@ export default class DailyCanvasExtension extends Extension {
         this._enabledSourcesPrev = this._settings.get_strv('enabled-sources');
         this._enabledSourcesHandler = this._settings.connect(
             'changed::enabled-sources', () => this._onEnabledSourcesChanged());
+    }
+
+    // Order matters: cancel the Cancellable so any pending Soup callback
+    // bails out, then abort() the session to stop new requests, then drop
+    // the indicator. Failing to do all four leaks shell-side state.
+    disable() {
+        if (this._initialTimeoutId) {
+            GLib.source_remove(this._initialTimeoutId);
+            this._initialTimeoutId = null;
+        }
+        if (this._tickTimeoutId) {
+            GLib.source_remove(this._tickTimeoutId);
+            this._tickTimeoutId = null;
+        }
+        if (this._accentIdleId) {
+            GLib.source_remove(this._accentIdleId);
+            this._accentIdleId = null;
+        }
+        if (this._loginProxy && this._loginSignalId) {
+            this._loginProxy.disconnect(this._loginSignalId);
+            this._loginSignalId = null;
+        }
+        this._loginProxy = null;
+        if (this._networkMonitor && this._networkSignalId) {
+            this._networkMonitor.disconnect(this._networkSignalId);
+            this._networkSignalId = null;
+        }
+        this._networkMonitor = null;
+        if (this._enabledSourcesHandler && this._settings) {
+            this._settings.disconnect(this._enabledSourcesHandler);
+            this._enabledSourcesHandler = null;
+        }
+        this._enabledSourcesPrev = null;
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+        if (this._session) {
+            this._session.abort();
+            this._session = null;
+        }
+        this._indicator?.destroy();
+        this._indicator = null;
+        this._settings = null;
     }
 
     // Sweep download + thumbs dirs, removing files whose YYYYMMDD prefix is
@@ -660,13 +229,7 @@ export default class DailyCanvasExtension extends Extension {
     }
 
     _networkAvailable() {
-        try {
-            return Gio.NetworkMonitor.get_default().network_available;
-        } catch (_e) {
-            // If we can't query the monitor, assume online and let Soup
-            // surface real failures.
-            return true;
-        }
+        return Gio.NetworkMonitor.get_default().network_available;
     }
 
     // One-shot: when the network flips available, fire a refresh and drop
@@ -707,13 +270,9 @@ export default class DailyCanvasExtension extends Extension {
                 const [aboutToSleep] = params.deep_unpack();
                 if (aboutToSleep)
                     return;
-                // Cancel any pending timer so we don't double-fire if the
-                // wake landed right before a scheduled tick.
-                if (this._tickTimeoutId) {
-                    GLib.source_remove(this._tickTimeoutId);
-                    this._tickTimeoutId = null;
-                }
                 this.refresh(false);
+                // _scheduleNextTick drops any pending timer first, so a wake
+                // landing just before a scheduled tick can't double-fire.
                 this._scheduleNextTick();
             });
         } catch (e) {
@@ -726,6 +285,10 @@ export default class DailyCanvasExtension extends Extension {
     // some shells, but the worst case here is ~24h so we're safely inside
     // the 32-bit range.
     _scheduleNextTick() {
+        if (this._tickTimeoutId) {
+            GLib.source_remove(this._tickTimeoutId);
+            this._tickTimeoutId = null;
+        }
         const delay = this._secondsUntilNextRefresh();
         this._tickTimeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delay, () => {
             this._tickTimeoutId = null;
@@ -749,50 +312,6 @@ export default class DailyCanvasExtension extends Extension {
         const firstTarget = REFRESH_TIME_OFFSETS_MINUTES[0];
         const minutesUntilMidnight = 24 * 60 - nowMinutes;
         return Math.max(MIN_RESCHEDULE_SECONDS, (minutesUntilMidnight + firstTarget) * 60 - nowSeconds);
-    }
-
-    // Order matters: cancel the Cancellable so any pending Soup callback
-    // bails out, then abort() the session to stop new requests, then drop
-    // the indicator. Failing to do all four leaks shell-side state.
-    disable() {
-        if (this._initialTimeoutId) {
-            GLib.source_remove(this._initialTimeoutId);
-            this._initialTimeoutId = null;
-        }
-        if (this._tickTimeoutId) {
-            GLib.source_remove(this._tickTimeoutId);
-            this._tickTimeoutId = null;
-        }
-        if (this._accentIdleId) {
-            GLib.source_remove(this._accentIdleId);
-            this._accentIdleId = null;
-        }
-        if (this._loginProxy && this._loginSignalId) {
-            this._loginProxy.disconnect(this._loginSignalId);
-            this._loginSignalId = null;
-        }
-        this._loginProxy = null;
-        if (this._networkMonitor && this._networkSignalId) {
-            this._networkMonitor.disconnect(this._networkSignalId);
-            this._networkSignalId = null;
-        }
-        this._networkMonitor = null;
-        if (this._enabledSourcesHandler && this._settings) {
-            this._settings.disconnect(this._enabledSourcesHandler);
-            this._enabledSourcesHandler = null;
-        }
-        this._enabledSourcesPrev = null;
-        if (this._cancellable) {
-            this._cancellable.cancel();
-            this._cancellable = null;
-        }
-        if (this._session) {
-            this._session.abort();
-            this._session = null;
-        }
-        this._indicator?.destroy();
-        this._indicator = null;
-        this._settings = null;
     }
 
     _restoreIndicatorState() {
@@ -882,19 +401,6 @@ export default class DailyCanvasExtension extends Extension {
         if (configured)
             return configured;
         return GLib.build_filenamev([GLib.get_user_data_dir(), 'backgrounds', 'daily-canvas']);
-    }
-
-    // Compose the args bag passed into a provider's fetchAvailable. Reads
-    // current settings; the source can ignore fields it doesn't use.
-    _providerArgs(count) {
-        return {
-            apiKey: this._apiKeyFor.bind(this),  // bound below — overwritten per call
-            resolution: this._settings.get_string('resolution'),
-            market: this._settings.get_string('bing-market'),
-            count,
-            session: this._session,
-            signal: this._cancellable,
-        };
     }
 
     // Map source-id → API key gschema key. Returns '' when no key is set or
@@ -1486,13 +992,9 @@ export default class DailyCanvasExtension extends Extension {
             bg.set_string('picture-options', 'zoom');
 
         if (this._settings.get_boolean('set-lock-screen')) {
-            try {
-                const screensaver = new Gio.Settings({schema: 'org.gnome.desktop.screensaver'});
-                screensaver.set_string('picture-uri', uri);
-                screensaver.set_string('picture-options', 'zoom');
-            } catch (e) {
-                logError(e, '[daily-canvas] could not update lock screen');
-            }
+            const screensaver = new Gio.Settings({schema: 'org.gnome.desktop.screensaver'});
+            screensaver.set_string('picture-uri', uri);
+            screensaver.set_string('picture-options', 'zoom');
         }
 
         if (this._settings.get_boolean('set-accent-color'))
@@ -1517,7 +1019,7 @@ export default class DailyCanvasExtension extends Extension {
 
     _applyAccentColor(path) {
         try {
-            const accent = _pickAccent(path);
+            const accent = pickAccent(path);
             if (!accent)
                 return;
             const iface = new Gio.Settings({schema: 'org.gnome.desktop.interface'});

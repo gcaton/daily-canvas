@@ -83,7 +83,9 @@ export default class DailyCanvasPreferences extends ExtensionPreferences {
 
         const intro = new Adw.PreferencesGroup({
             title: _('Photo sources'),
-            description: _('Toggle the sources you want. Bing is always pulled when enabled (its image changes daily); one other enabled source is chosen at random each day to be the wallpaper. Some sources require a free API key.'),
+            description: _('Toggle the sources you want. Bing is always pulled when enabled (its image changes daily); '
+                + 'one other enabled source is chosen at random each day to be the wallpaper. '
+                + 'Some sources require a free API key.'),
         });
         page.add(intro);
 
