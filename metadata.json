@@ -5,7 +5,7 @@
     "shell-version": ["51"],
     "settings-schema": "org.gnome.shell.extensions.daily-canvas",
     "gettext-domain": "daily-canvas",
-    "url": "https://github.com/gcaton/gbw",
+    "url": "https://github.com/gcaton/daily-canvas",
     "version": 2,
     "version-name": "1.1.0"
 }

@@ -40,7 +40,7 @@ const DISK_CACHE_BYTES = 500 * 1024 * 1024;
 // Per Wikimedia API policy our user-agent must identify the project and
 // give a way to contact the operator. Other providers (Bing, APOD,
 // Unsplash, Pexels) accept this format unchanged.
-const USER_AGENT = 'daily-canvas/1.0 (+https://github.com/gcaton/gbw)';
+const USER_AGENT = 'daily-canvas/1.0 (+https://github.com/gcaton/daily-canvas)';
 
 export default class DailyCanvasExtension extends Extension {
     enable() {
