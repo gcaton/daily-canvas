@@ -69,6 +69,8 @@ export const name = 'Bing';
 export const requiresApiKey = false;
 export const attributionRequired = true;
 export const archiveSupported = true;
+// Publishes one dated image per day, so a newer one can appear mid-day.
+export const dailyFeed = true;
 
 export async function fetchAvailable({resolution, market, count, session, signal}) {
     const n = Math.max(1, Math.min(8, count | 0 || 1));

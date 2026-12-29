@@ -105,6 +105,7 @@ export default class DailyCanvasExtension extends Extension {
             this._cancellable.cancel();
             this._cancellable = null;
         }
+        this._busy = false;
         if (this._session) {
             this._session.abort();
             this._session = null;
@@ -471,8 +472,7 @@ export default class DailyCanvasExtension extends Extension {
             return {bing: null, picked: bing};
 
         const today = this._todayString();
-        const lastUpdate = this._settings.get_string('last-update-date');
-        const dayChanged = lastUpdate !== today;
+        const dayChanged = this._settings.get_string('last-refresh-date') !== today;
         let pickedId = this._settings.get_string('today-other-source');
 
         // Re-roll on day change, forced refresh, or when the stored pick is
@@ -503,7 +503,7 @@ export default class DailyCanvasExtension extends Extension {
     // archive grid can sort newest-first. Returns null when the source has no
     // matching candidates; throws on outright network/API failure (caller is
     // responsible for deciding whether that's fatal).
-    async _pullSource(source, dir, thumbDir, dims, count, nowEpoch) {
+    async _pullSource(source, dir, thumbDir, dims, count, nowEpoch, cancellable) {
         const args = {
             apiKey: this._apiKeyFor(source.id),
             resolution: this._settings.get_string('resolution'),
@@ -511,9 +511,10 @@ export default class DailyCanvasExtension extends Extension {
             localFolder: this._settings.get_string('local-folder'),
             count,
             session: this._session,
-            signal: this._cancellable,
+            signal: cancellable,
         };
-        const rawEntries = await this._withRetry(() => source.fetchAvailable(args));
+        const rawEntries = await this._withRetry(() => source.fetchAvailable(args), cancellable);
+        cancellable.set_error_if_cancelled();
         this._markSourceFetched(source.id);
         log(`[daily-canvas] ${source.id}: ${rawEntries.length} entries returned`);
 
@@ -544,6 +545,11 @@ export default class DailyCanvasExtension extends Extension {
     // the menu's "Refresh now" item and after un-pinning. The _busy flag
     // serializes with _applyArchiveEntry so two concurrent runs can't
     // race on Soup writes or wallpaper application.
+    //
+    // disable() can run during any await below (screen lock does this), and
+    // enable() may follow before we resume. The cancellable captured here
+    // identifies our enable cycle: re-check it after every await, before
+    // touching `this`.
     async refresh(force) {
         if (this._busy)
             return;
@@ -551,12 +557,13 @@ export default class DailyCanvasExtension extends Extension {
             this._armNetworkRetry();
             return;
         }
+        const cancellable = this._cancellable;
         this._busy = true;
         this._indicator?.setBusy(true);
 
         try {
             const today = this._todayString();
-            const haveCurrent = this._settings.get_string('last-update-date') === today
+            const haveCurrent = this._settings.get_string('last-refresh-date') === today
                 && GLib.file_test(this._settings.get_string('last-image-path'), GLib.FileTest.EXISTS);
 
             const sel = this._selectTodaySources(force);
@@ -579,7 +586,7 @@ export default class DailyCanvasExtension extends Extension {
             // a best-effort cache-only fetch — its failure must not stop the
             // wallpaper rotation.
             const pickedBatch = await this._pullSource(
-                sel.picked, dir, thumbDir, dims, archiveDays, nowEpoch);
+                sel.picked, dir, thumbDir, dims, archiveDays, nowEpoch, cancellable);
             if (!pickedBatch) {
                 log(`[daily-canvas] ${sel.picked.id}: no usable entries; keeping current wallpaper`);
                 return;
@@ -590,14 +597,21 @@ export default class DailyCanvasExtension extends Extension {
             // archive thumbs are backfilled below across the whole cache so
             // cross-source entries don't get stuck on placeholders.
             const pinned = this._settings.get_boolean('pinned');
-            let applied = pickedBatch.entries[0];
-            if (!pinned && (force || !haveCurrent)) {
-                applied = await this._fetchAndVerifyEntry(pickedBatch.candidates, dims);
+            const previousTitle = this._settings.get_string('last-image-title');
+            // Daily feeds may publish after our first check of the day, so a
+            // later check still applies an image newer than the last one.
+            const newerPublished = sel.picked.dailyFeed
+                && pickedBatch.entries[0].startdate > this._settings.get_string('last-refresh-startdate');
+            let applied = null;
+            if (!pinned && (force || !haveCurrent || newerPublished)) {
+                applied = await this._fetchAndVerifyEntry(pickedBatch.candidates, dims, cancellable);
                 if (!applied) {
                     log(`[daily-canvas] ${sel.picked.id}: every candidate failed dim probe; keeping current wallpaper`);
                     return;
                 }
                 this._applyEntry(applied);
+                this._settings.set_string('last-refresh-date', today);
+                this._settings.set_string('last-refresh-startdate', applied.startdate || '');
             }
 
             // Best-effort Bing companion fetch — its result feeds the cache
@@ -606,8 +620,9 @@ export default class DailyCanvasExtension extends Extension {
             if (sel.bing) {
                 try {
                     bingBatch = await this._pullSource(
-                        sel.bing, dir, thumbDir, dims, archiveDays, nowEpoch);
+                        sel.bing, dir, thumbDir, dims, archiveDays, nowEpoch, cancellable);
                 } catch (e) {
+                    cancellable.set_error_if_cancelled();
                     log(`[daily-canvas] bing companion fetch failed: ${e.message ?? e}`);
                 }
             }
@@ -652,16 +667,17 @@ export default class DailyCanvasExtension extends Extension {
                     return Promise.resolve();
                 if (GLib.file_test(e.thumbPath, GLib.FileTest.EXISTS))
                     return Promise.resolve();
-                return this._downloadImage(e.thumbUrl, e.thumbPath).catch(err => {
-                    log(`[daily-canvas] thumb download failed for ${e.thumbUrl}: ${err.message}`);
+                return this._downloadImage(e.thumbUrl, e.thumbPath, cancellable).catch(err => {
+                    if (!cancellable.is_cancelled())
+                        log(`[daily-canvas] thumb download failed for ${e.thumbUrl}: ${err.message}`);
                 });
             }));
+            cancellable.set_error_if_cancelled();
 
             // Notify only when we actually swapped to a different image
             // (skips first run, where previousTitle is empty, and skips
             // re-applying the same image after force-refresh).
-            const previousTitle = this._settings.get_string('last-image-title');
-            if (applied && !pinned
+            if (applied
                 && this._settings.get_boolean('notify-on-new-image')
                 && previousTitle && applied.title
                 && applied.title !== previousTitle) {
@@ -675,11 +691,15 @@ export default class DailyCanvasExtension extends Extension {
             this._pruneOldImages(dir, thumbDir, newCache);
             this._enforceDiskCap(dir);
         } catch (e) {
+            if (cancellable.is_cancelled())
+                return;
             logError(e, '[daily-canvas] refresh failed');
             Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
         } finally {
-            this._busy = false;
-            this._indicator?.setBusy(false);
+            if (!cancellable.is_cancelled()) {
+                this._busy = false;
+                this._indicator?.setBusy(false);
+            }
         }
     }
 
@@ -792,12 +812,14 @@ export default class DailyCanvasExtension extends Extension {
     // user's resolution. Used by refresh() to avoid applying a portrait /
     // undersized APOD entry after the pre-filter passed it through on
     // unknown dims.
-    async _fetchAndVerifyEntry(candidates, dims) {
+    async _fetchAndVerifyEntry(candidates, dims, cancellable) {
         for (const entry of candidates) {
             try {
                 if (!GLib.file_test(entry.path, GLib.FileTest.EXISTS))
-                    await this._withRetry(() => this._downloadImage(entry.url, entry.path));
+                    await this._withRetry(() => this._downloadImage(entry.url, entry.path, cancellable), cancellable);
+                cancellable.set_error_if_cancelled();
             } catch (e) {
+                cancellable.set_error_if_cancelled();
                 log(`[daily-canvas] download failed for ${entry.url}: ${e.message}`);
                 continue;
             }
@@ -842,24 +864,30 @@ export default class DailyCanvasExtension extends Extension {
     async _applyArchiveEntry(entry) {
         if (this._busy)
             return;
+        const cancellable = this._cancellable;
         this._busy = true;
         this._indicator?.setBusy(true);
         try {
             if (!GLib.file_test(entry.path, GLib.FileTest.EXISTS)) {
                 const dir = GLib.path_get_dirname(entry.path);
                 GLib.mkdir_with_parents(dir, 0o755);
-                await this._withRetry(() => this._downloadImage(entry.url, entry.path));
+                await this._withRetry(() => this._downloadImage(entry.url, entry.path, cancellable), cancellable);
+                cancellable.set_error_if_cancelled();
             }
             this._applyEntry(entry);
             this._indicator?.setMetadata(this._currentDisplayMetadata());
             this._indicator?.setHero(this._currentDisplayPath());
             this._renderArchive(this._readArchiveCache());
         } catch (e) {
+            if (cancellable.is_cancelled())
+                return;
             logError(e, '[daily-canvas] archive apply failed');
             Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
         } finally {
-            this._busy = false;
-            this._indicator?.setBusy(false);
+            if (!cancellable.is_cancelled()) {
+                this._busy = false;
+                this._indicator?.setBusy(false);
+            }
         }
     }
 
@@ -868,7 +896,10 @@ export default class DailyCanvasExtension extends Extension {
     // entry might be older than the live image — we want THIS entry pinned,
     // identified by its own startdate/title/source.
     async _applyArchiveEntryAndPin(entry) {
+        const cancellable = this._cancellable;
         await this._applyArchiveEntry(entry);
+        if (cancellable.is_cancelled())
+            return;
         this._settings.set_boolean('pinned', true);
         this._settings.set_string('pinned-image-source', entry.source || '');
         this._settings.set_string('pinned-image-source-id', entry.sourceId || '');
@@ -894,7 +925,11 @@ export default class DailyCanvasExtension extends Extension {
     _safeFilename(entry, url) {
         const source = (entry.source || 'unknown').replace(/[^a-z0-9]+/gi, '');
         const date = entry.startdate || entry.fetchedAt || this._todayString();
-        const tail = (url || '').split('/').pop().split('?')[0] || 'image.jpg';
+        // Bing serves every image from `/th?id=<image>_<resolution>.jpg`, so the
+        // basename alone would collide across resolutions and markets.
+        const [base, query = ''] = (url || '').split('/').pop().split('?');
+        const queryId = query.match(/(?:^|&)id=([^&]+)/)?.[1];
+        const tail = queryId || base || 'image.jpg';
         const sanitized = tail.replace(/[^a-zA-Z0-9._-]+/g, '_');
         return `${source}_${date}_${sanitized}`;
     }
@@ -902,21 +937,21 @@ export default class DailyCanvasExtension extends Extension {
     // Run `fn` and retry once after a short delay on rejection. Wraps Soup
     // calls that can fail on a Wi-Fi blip — without this, a single transient
     // error fires Main.notifyError and the user waits until the next
-    // scheduled tick. Sleep honours _cancellable so disable() unblocks.
-    async _withRetry(fn, attempts = 2, delaySeconds = 30) {
+    // scheduled tick. Sleep honours the cancellable so disable() unblocks.
+    async _withRetry(fn, cancellable, attempts = 2, delaySeconds = 30) {
         let lastErr;
         for (let i = 0; i < attempts; i++) {
-            if (this._cancellable?.is_cancelled())
-                throw new Error('cancelled');
+            cancellable.set_error_if_cancelled();
             try {
                 return await fn();
             } catch (e) {
                 lastErr = e;
+                cancellable.set_error_if_cancelled();
                 if (i === attempts - 1)
                     break;
                 log(`[daily-canvas] transient fetch failure, retrying in ${delaySeconds}s: ${e.message}`);
                 try {
-                    await this._cancellableSleep(delaySeconds);
+                    await this._cancellableSleep(delaySeconds, cancellable);
                 } catch (_e) {
                     throw lastErr;
                 }
@@ -925,7 +960,7 @@ export default class DailyCanvasExtension extends Extension {
         throw lastErr;
     }
 
-    _cancellableSleep(seconds) {
+    _cancellableSleep(seconds, cancellable) {
         return new Promise((resolve, reject) => {
             let timeoutId = null;
             let cancelHandlerId = null;
@@ -934,8 +969,8 @@ export default class DailyCanvasExtension extends Extension {
                     GLib.source_remove(timeoutId);
                     timeoutId = null;
                 }
-                if (cancelHandlerId && this._cancellable) {
-                    this._cancellable.disconnect(cancelHandlerId);
+                if (cancelHandlerId) {
+                    cancellable.disconnect(cancelHandlerId);
                     cancelHandlerId = null;
                 }
             };
@@ -945,22 +980,23 @@ export default class DailyCanvasExtension extends Extension {
                 resolve();
                 return GLib.SOURCE_REMOVE;
             });
-            if (this._cancellable) {
-                // Gio.Cancellable.connect takes only the callback in GJS;
-                // passing a signal name as the first arg trips a runtime
-                // warning and silently breaks the cancellation hookup.
-                cancelHandlerId = this._cancellable.connect(() => {
-                    cleanup();
-                    reject(new Error('cancelled'));
-                });
-            }
+            // Gio.Cancellable.connect takes only the callback in GJS;
+            // passing a signal name as the first arg trips a runtime
+            // warning and silently breaks the cancellation hookup.
+            cancelHandlerId = cancellable.connect(() => {
+                // Never disconnect() from inside the handler: GCancellable
+                // waits for running handlers, so it would deadlock the shell.
+                cancelHandlerId = null;
+                cleanup();
+                reject(new Error('cancelled'));
+            });
         });
     }
 
-    _downloadImage(url, path) {
+    _downloadImage(url, path, cancellable) {
         return new Promise((resolve, reject) => {
             const message = Soup.Message.new('GET', url);
-            this._session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, this._cancellable, (session, res) => {
+            this._session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, cancellable, (session, res) => {
                 try {
                     const bytes = session.send_and_read_finish(res);
                     if (message.get_status() !== Soup.Status.OK) {

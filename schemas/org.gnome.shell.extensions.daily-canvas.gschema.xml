@@ -114,7 +114,19 @@
 
         <key name="last-update-date" type="s">
             <default>""</default>
-            <summary>YYYYMMDD of the last successful refresh</summary>
+            <summary>YYYYMMDD date of the most recently applied image</summary>
+            <description>The image's own publication date where the source provides one, so it can be older than the day it was applied.</description>
+        </key>
+
+        <key name="last-refresh-date" type="s">
+            <default>""</default>
+            <summary>YYYYMMDD local day on which a refresh last applied a wallpaper</summary>
+        </key>
+
+        <key name="last-refresh-startdate" type="s">
+            <default>""</default>
+            <summary>YYYYMMDD publication date of the image that refresh applied</summary>
+            <description>Lets later checks the same day pick up a daily image published after the first check.</description>
         </key>
 
         <key name="last-image-source" type="s">

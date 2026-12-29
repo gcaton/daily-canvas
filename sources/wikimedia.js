@@ -84,6 +84,8 @@ export const name = 'Wikimedia Commons';
 export const requiresApiKey = false;
 export const attributionRequired = true;
 export const archiveSupported = true;
+// Publishes one dated image per day, so a newer one can appear mid-day.
+export const dailyFeed = true;
 
 export async function fetchAvailable({resolution, count, session, signal}) {
     const dims = resolutionDims(resolution);
@@ -92,6 +94,8 @@ export async function fetchAvailable({resolution, count, session, signal}) {
     let day = GLib.DateTime.new_now_local();
 
     for (let i = 0; i < MAX_DAY_LOOKUPS && out.length < target; i++) {
+        // The per-day catches below would otherwise retry every remaining day.
+        signal?.set_error_if_cancelled();
         const iso = _yyyymmdd(day);
         day = day.add_days(-1);
 

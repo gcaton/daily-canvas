@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-GNOME Shell extension (UUID `daily-canvas@gcaton.github.com`, targets `shell-version` 50) that rotates a daily wallpaper across one or more curated photo sources you enable: Bing image-of-the-day, NASA APOD, Unsplash, Pexels, Wikimedia Commons Picture of the Day, and a Local-folder source (random pick from a user-chosen directory). Pure GJS — no Node, no bundler, no test framework.
+GNOME Shell extension (UUID `daily-canvas@gcaton.github.com`, targets `shell-version` 51) that rotates a daily wallpaper across one or more curated photo sources you enable: Bing image-of-the-day, NASA APOD, Unsplash, Pexels, Wikimedia Commons Picture of the Day, and a Local-folder source (random pick from a user-chosen directory). Pure GJS — no Node, no bundler, no test framework.
 
 ## Commit conventions
 
@@ -55,7 +55,7 @@ Runs in `gnome-shell-extension-prefs`, not the shell. It cannot import from `ext
 ### `schemas/org.gnome.shell.extensions.daily-canvas.gschema.xml`
 The contract between `extension.js`, `prefs.js`, and the source modules. Keys split into two groups:
 - **Configuration**: `enabled-sources` (as), `rotation-strategy`, `resolution` (enum), `bing-market`, `unsplash-api-key`, `pexels-api-key`, `nasa-api-key`, `local-folder`, `set-dark-wallpaper`, `set-lock-screen`, `set-accent-color`, `notify-on-new-image`, `download-folder`, `archive-days`.
-- **Persisted state**: `last-update-date` (YYYYMMDD), `daily-cycle-cursor`, `last-image-{source,source-id,path,title,attribution,attribution-link,license}`, `pinned`, `pinned-image-*` mirrors, `archive-cache` (JSON-encoded array of `Entry`), `cache-version`.
+- **Persisted state**: `last-update-date` (the applied image's own date, YYYYMMDD), `last-refresh-date` (local day a refresh last applied a wallpaper), `last-refresh-startdate`, `daily-cycle-cursor`, `last-image-{source,source-id,path,title,attribution,attribution-link,license}`, `pinned`, `pinned-image-*` mirrors, `archive-cache` (JSON-encoded array of `Entry`), `cache-version`.
 
 When adding a key: update the XML, run `make schemas`, then `just update`. The extension caches a `Gio.Settings` reference on enable, so a schema change without reinstall will read stale schema info.
 
