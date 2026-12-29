@@ -21,8 +21,9 @@ import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/ex
 
 import {Indicator, ARCHIVE_PER_SOURCE} from './lib/indicator.js';
 import {pickAccent} from './lib/accent.js';
+import {copyFile, deleteFile, imageDimensions, listFiles, writeBytes} from './lib/files.js';
 import {getSource, resolveEnabled} from './sources/index.js';
-import {matchesResolution, probeJpegDimensions, resolutionDims} from './sources/common.js';
+import {matchesResolution, resolutionDims} from './sources/common.js';
 
 const FIRST_REFRESH_DELAY_SECONDS = 5;
 // Sources rotate per local midnight; sample a few times early in the day so
@@ -82,10 +83,6 @@ export default class DailyCanvasExtension extends Extension {
             GLib.source_remove(this._tickTimeoutId);
             this._tickTimeoutId = null;
         }
-        if (this._accentIdleId) {
-            GLib.source_remove(this._accentIdleId);
-            this._accentIdleId = null;
-        }
         if (this._loginProxy && this._loginSignalId) {
             this._loginProxy.disconnect(this._loginSignalId);
             this._loginSignalId = null;
@@ -121,7 +118,7 @@ export default class DailyCanvasExtension extends Extension {
     //   - keep last-image-path even if older than the cutoff, so a pinned
     //     image isn't deleted out from under the live wallpaper;
     //   - silently ignore enumeration / unlink failures — best-effort cleanup.
-    _pruneOldImages(dir, thumbDir, cache) {
+    async _pruneOldImages(dir, thumbDir, cache, cancellable) {
         // Cutoff must match the date-prefix `_safeFilename` puts on disk
         // (startdate → fetchedAt). Using fetchedAt-first here makes the cutoff
         // collapse to today on every refresh, which then deletes every file
@@ -139,37 +136,14 @@ export default class DailyCanvasExtension extends Extension {
         ].filter(p => p));
 
         for (const target of [dir, thumbDir]) {
-            let dirHandle;
-            try {
-                dirHandle = Gio.File.new_for_path(target).enumerate_children(
-                    'standard::name,standard::type',
-                    Gio.FileQueryInfoFlags.NONE,
-                    null
-                );
-            } catch (_e) {
-                continue;
-            }
-            try {
-                let info;
-                while ((info = dirHandle.next_file(null)) !== null) {
-                    if (info.get_file_type() !== Gio.FileType.REGULAR)
-                        continue;
-                    const name = info.get_name();
-                    // Filenames are `{source}_{YYYYMMDD}_{tail}`.
-                    const m = name.match(/^[a-z]+_(\d{8})_/);
-                    if (!m || m[1] >= cutoff)
-                        continue;
-                    const path = GLib.build_filenamev([target, name]);
-                    if (protectedPaths.has(path))
-                        continue;
-                    try {
-                        Gio.File.new_for_path(path).delete(null);
-                    } catch (_e) {
-                        // best-effort
-                    }
-                }
-            } finally {
-                dirHandle.close(null);
+            for (const info of await listFiles(target, 'standard::name', cancellable)) {
+                // Filenames are `{source}_{YYYYMMDD}_{tail}`.
+                const m = info.get_name().match(/^[a-z]+_(\d{8})_/);
+                if (!m || m[1] >= cutoff)
+                    continue;
+                const path = GLib.build_filenamev([target, info.get_name()]);
+                if (!protectedPaths.has(path))
+                    await deleteFile(path, cancellable);
             }
         }
     }
@@ -179,37 +153,18 @@ export default class DailyCanvasExtension extends Extension {
     // under. Skip live + pinned images so we never delete files referenced
     // by gsettings. Thumbs dir is excluded — entries are tiny and capping
     // them risks the archive grid showing placeholders.
-    _enforceDiskCap(dir) {
+    async _enforceDiskCap(dir, cancellable) {
         const liveImage = this._settings.get_string('last-image-path');
         const pinnedImage = this._settings.get_string('pinned-image-path');
         const protectedPaths = new Set([liveImage, pinnedImage].filter(p => p));
 
-        const files = [];
-        let total = 0;
-        let dirHandle;
-        try {
-            dirHandle = Gio.File.new_for_path(dir).enumerate_children(
-                'standard::name,standard::type,standard::size,time::modified',
-                Gio.FileQueryInfoFlags.NONE,
-                null
-            );
-        } catch (_e) {
-            return;
-        }
-        try {
-            let info;
-            while ((info = dirHandle.next_file(null)) !== null) {
-                if (info.get_file_type() !== Gio.FileType.REGULAR)
-                    continue;
-                const path = GLib.build_filenamev([dir, info.get_name()]);
-                const size = info.get_size();
-                const mtime = info.get_modification_date_time()?.to_unix() ?? 0;
-                total += size;
-                files.push({path, size, mtime});
-            }
-        } finally {
-            dirHandle.close(null);
-        }
+        const infos = await listFiles(dir, 'standard::size,time::modified', cancellable);
+        const files = infos.map(info => ({
+            path: GLib.build_filenamev([dir, info.get_name()]),
+            size: info.get_size(),
+            mtime: info.get_modification_date_time()?.to_unix() ?? 0,
+        }));
+        let total = files.reduce((sum, f) => sum + f.size, 0);
 
         if (total <= DISK_CACHE_BYTES)
             return;
@@ -220,12 +175,8 @@ export default class DailyCanvasExtension extends Extension {
                 break;
             if (protectedPaths.has(f.path))
                 continue;
-            try {
-                Gio.File.new_for_path(f.path).delete(null);
+            if (await deleteFile(f.path, cancellable))
                 total -= f.size;
-            } catch (_e) {
-                // best-effort
-            }
         }
     }
 
@@ -599,12 +550,19 @@ export default class DailyCanvasExtension extends Extension {
             const pinned = this._settings.get_boolean('pinned');
             const previousTitle = this._settings.get_string('last-image-title');
             // Daily feeds may publish after our first check of the day, so a
-            // later check still applies an image newer than the last one.
-            const newerPublished = sel.picked.dailyFeed
-                && pickedBatch.entries[0].startdate > this._settings.get_string('last-refresh-startdate');
+            // later check still considers images newer than the last one.
+            const needImage = force || !haveCurrent;
+            let toTry = [];
+            if (needImage) {
+                toTry = pickedBatch.candidates;
+            } else if (sel.picked.dailyFeed) {
+                const lastDate = this._settings.get_string('last-refresh-startdate');
+                toTry = pickedBatch.candidates.filter(e => e.startdate > lastDate);
+            }
             let applied = null;
-            if (!pinned && (force || !haveCurrent || newerPublished)) {
-                applied = await this._fetchAndVerifyEntry(pickedBatch.candidates, dims, cancellable);
+            if (!pinned && toTry.length)
+                applied = await this._fetchAndVerifyEntry(toTry, dims, cancellable);
+            if (!pinned && (needImage || applied)) {
                 if (!applied) {
                     log(`[daily-canvas] ${sel.picked.id}: every candidate failed dim probe; keeping current wallpaper`);
                     return;
@@ -688,8 +646,9 @@ export default class DailyCanvasExtension extends Extension {
             this._indicator?.setHero(this._currentDisplayPath());
             this._renderArchive(newCache);
 
-            this._pruneOldImages(dir, thumbDir, newCache);
-            this._enforceDiskCap(dir);
+            await this._pruneOldImages(dir, thumbDir, newCache, cancellable);
+            cancellable.set_error_if_cancelled();
+            await this._enforceDiskCap(dir, cancellable);
         } catch (e) {
             if (cancellable.is_cancelled())
                 return;
@@ -807,7 +766,7 @@ export default class DailyCanvasExtension extends Extension {
         }
     }
 
-    // Walk `candidates` in order: download each, probe its JPEG dims if the
+    // Walk `candidates` in order: download each, probe its dims if the
     // provider didn't supply them, and return the first one that matches the
     // user's resolution. Used by refresh() to avoid applying a portrait /
     // undersized APOD entry after the pre-filter passed it through on
@@ -824,11 +783,14 @@ export default class DailyCanvasExtension extends Extension {
                 continue;
             }
             if (!entry.width || !entry.height) {
-                const probed = probeJpegDimensions(entry.path);
-                if (probed) {
-                    entry.width = probed.width;
-                    entry.height = probed.height;
+                const probed = await imageDimensions(entry.path, cancellable);
+                cancellable.set_error_if_cancelled();
+                if (!probed) {
+                    log(`[daily-canvas] entry ${entry.sourceId} is not a readable image`);
+                    continue;
                 }
+                entry.width = probed.width;
+                entry.height = probed.height;
             }
             if (matchesResolution(entry, dims.width, dims.height))
                 return entry;
@@ -859,6 +821,22 @@ export default class DailyCanvasExtension extends Extension {
         this._settings.set_string('last-image-attribution', entry.attribution || '');
         this._settings.set_string('last-image-attribution-link', entry.attributionLink || '');
         this._settings.set_string('last-image-license', entry.licenseLabel || '');
+        this._reportUse(entry);
+    }
+
+    // Some providers require a call when a photo is used. Fire-and-forget: a
+    // failure must not affect the wallpaper.
+    _reportUse(entry) {
+        const cancellable = this._cancellable;
+        getSource(entry.source)?.reportUse?.({
+            entry,
+            apiKey: this._apiKeyFor(entry.source),
+            session: this._session,
+            signal: cancellable,
+        }).catch(e => {
+            if (!cancellable.is_cancelled())
+                log(`[daily-canvas] ${entry.source}: could not report photo use: ${e.message}`);
+        });
     }
 
     async _applyArchiveEntry(entry) {
@@ -1003,11 +981,7 @@ export default class DailyCanvasExtension extends Extension {
                         reject(new Error(`Image download HTTP ${message.get_status()}`));
                         return;
                     }
-                    const file = Gio.File.new_for_path(path);
-                    const stream = file.replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
-                    stream.write_bytes(bytes, null);
-                    stream.close(null);
-                    resolve();
+                    resolve(writeBytes(path, bytes, cancellable));
                 } catch (e) {
                     reject(e);
                 }
@@ -1034,29 +1008,16 @@ export default class DailyCanvasExtension extends Extension {
         }
 
         if (this._settings.get_boolean('set-accent-color'))
-            this._scheduleAccentUpdate(path);
-    }
-
-    // GJS is single-threaded so we can't truly background the per-pixel
-    // accent extraction, but deferring via idle_add lets the shell paint
-    // the new wallpaper before we kick off the JPEG decode + sample loop.
-    // The id is tracked so disable() cancels a pending update.
-    _scheduleAccentUpdate(path) {
-        if (this._accentIdleId) {
-            GLib.source_remove(this._accentIdleId);
-            this._accentIdleId = null;
-        }
-        this._accentIdleId = GLib.idle_add(GLib.PRIORITY_LOW, () => {
-            this._accentIdleId = null;
             this._applyAccentColor(path);
-            return GLib.SOURCE_REMOVE;
-        });
     }
 
-    _applyAccentColor(path) {
+    async _applyAccentColor(path) {
+        const cancellable = this._cancellable;
+        this._accentPath = path;
         try {
-            const accent = pickAccent(path);
-            if (!accent)
+            const accent = await pickAccent(path, cancellable);
+            // Skip if disabled, or if a newer wallpaper was applied meanwhile.
+            if (!accent || cancellable.is_cancelled() || this._accentPath !== path)
                 return;
             const iface = new Gio.Settings({schema: 'org.gnome.desktop.interface'});
             // accent-color landed in GNOME 47. Guard so older shells that
@@ -1069,7 +1030,8 @@ export default class DailyCanvasExtension extends Extension {
             iface.set_string('accent-color', accent);
             log(`[daily-canvas] set accent-color to ${accent}`);
         } catch (e) {
-            logError(e, '[daily-canvas] accent-color update failed');
+            if (!cancellable.is_cancelled())
+                logError(e, '[daily-canvas] accent-color update failed');
         }
     }
 
@@ -1099,7 +1061,7 @@ export default class DailyCanvasExtension extends Extension {
     // Copy the live wallpaper file into the user's Pictures dir under a
     // recognizable name. We never overwrite — if a file with the candidate
     // name already exists we append " (N)" until we find a free slot.
-    saveCurrentImageToPictures() {
+    async saveCurrentImageToPictures() {
         const src = this._settings.get_string('last-image-path');
         if (!src || !GLib.file_test(src, GLib.FileTest.EXISTS)) {
             Main.notify(_('Daily Canvas'), _('No image to save yet.'));
@@ -1130,14 +1092,15 @@ export default class DailyCanvasExtension extends Extension {
             n++;
         }
 
+        const cancellable = this._cancellable;
         try {
-            Gio.File.new_for_path(src).copy(
-                Gio.File.new_for_path(candidate),
-                Gio.FileCopyFlags.NONE,
-                null, null
-            );
+            await copyFile(src, candidate, cancellable);
+            if (cancellable.is_cancelled())
+                return;
             Main.notify(_('Daily Canvas'), _('Saved to %s').format(candidate));
         } catch (e) {
+            if (cancellable.is_cancelled())
+                return;
             logError(e, '[daily-canvas] could not save copy');
             Main.notifyError(_('Daily Canvas'), e.message ?? String(e));
         }

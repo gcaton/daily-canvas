@@ -7,25 +7,34 @@
 //
 // APOD entries are not always images — `media_type === 'video'` is common
 // (YouTube/Vimeo embeds) and gets filtered. The API does not expose intrinsic
-// dimensions; the orchestrator MUST verify dims via probeJpegDimensions on
+// dimensions; the orchestrator MUST verify dims via imageDimensions on
 // download before applying the image.
+
+import GLib from 'gi://GLib';
 
 import {fetchJson, makeEntry} from './common.js';
 
 const APOD_API = 'https://api.nasa.gov/planetary/apod';
+// Extra days requested beyond `count`, to make up for video entries and
+// images the resolution check rejects.
+const EXTRA_DAYS = 7;
 
 export const id = 'apod';
 export const name = 'NASA APOD';
 export const requiresApiKey = false;          // optional — DEMO_KEY fallback
 export const attributionRequired = true;
 export const archiveSupported = true;
+// Publishes one dated image per day, so a newer one can appear mid-day.
+export const dailyFeed = true;
 
 export async function fetchAvailable({apiKey, count, session, signal}) {
     const key = apiKey || 'DEMO_KEY';
-    // `count=N` returns N random recent images. `thumbs=true` makes APOD
-    // return a thumbnail URL even for video entries (we still skip them).
-    const n = Math.max(1, count | 0 || 1);
-    const url = `${APOD_API}?count=${n}&thumbs=true&api_key=${encodeURIComponent(key)}`;
+    // Ask for a date range ending at the latest published entry. We omit
+    // end_date: APOD rejects dates it hasn't published yet, and the local
+    // date can be ahead of NASA's.
+    const days = Math.max(1, count | 0 || 1) + EXTRA_DAYS;
+    const start = GLib.DateTime.new_now_utc().add_days(-days).format('%Y-%m-%d');
+    const url = `${APOD_API}?start_date=${start}&api_key=${encodeURIComponent(key)}`;
     const items = await fetchJson(session, url, signal);
     const list = Array.isArray(items) ? items : [items];
 
@@ -47,5 +56,7 @@ export async function fetchAvailable({apiKey, count, session, signal}) {
                 width: 0,
                 height: 0,
             });
-        });
+        })
+        // The API returns oldest first.
+        .sort((a, b) => b.startdate.localeCompare(a.startdate));
 }

@@ -6,7 +6,9 @@
 // our attribution link must be UTM-tagged and point to the photo page on
 // unsplash.com, not to the photographer's portfolio directly.
 
-import {fetchJson, makeEntry} from './common.js';
+import Soup from 'gi://Soup';
+
+import {fetchJson, makeEntry, sessionGet} from './common.js';
 
 const UNSPLASH_API = 'https://api.unsplash.com';
 const UTM = 'utm_source=daily-canvas&utm_medium=referral';
@@ -50,6 +52,18 @@ export async function fetchAvailable({apiKey, resolution, count, session, signal
                 thumbUrl: it.urls.small || it.urls.thumb || it.urls.regular,
                 width: it.width,
                 height: it.height,
+                downloadLocation: it.links?.download_location,
             });
         });
+}
+
+// Unsplash requires a request to the photo's download_location, query string
+// included, whenever the photo is used, e.g. set as wallpaper.
+export async function reportUse({entry, apiKey, session, signal}) {
+    // The prefix check keeps the API key from going to any other host.
+    if (!apiKey || !entry.downloadLocation?.startsWith(`${UNSPLASH_API}/`))
+        return;
+    const message = Soup.Message.new('GET', entry.downloadLocation);
+    message.get_request_headers().append('Authorization', `Client-ID ${apiKey}`);
+    await sessionGet(session, message, signal);
 }

@@ -11,8 +11,8 @@
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import GdkPixbuf from 'gi://GdkPixbuf';
 
+import {imageDimensions, listFiles, loadScaled, modifiedTime, saveJpeg} from '../lib/files.js';
 import {makeEntry} from './common.js';
 
 // GdkPixbuf decodes all of these out of the box; HEIC/RAW are intentionally
@@ -36,36 +36,15 @@ export const archiveSupported = true;
 // our managed download dir. Other sources omit this flag (default true).
 export const ownsFiles = false;
 
-function _enumeratePicturePaths(folder) {
-    const out = [];
-    let dirHandle;
-    try {
-        dirHandle = Gio.File.new_for_path(folder).enumerate_children(
-            'standard::name,standard::type',
-            Gio.FileQueryInfoFlags.NONE,
-            null
-        );
-    } catch (_e) {
-        return out;
-    }
-    try {
-        let info;
-        while ((info = dirHandle.next_file(null)) !== null) {
-            if (info.get_file_type() !== Gio.FileType.REGULAR)
-                continue;
-            const name = info.get_name();
+async function _enumeratePicturePaths(folder, cancellable) {
+    const infos = await listFiles(folder, 'standard::name', cancellable);
+    return infos
+        .map(info => info.get_name())
+        .filter(name => {
             const dot = name.lastIndexOf('.');
-            if (dot < 0)
-                continue;
-            const ext = name.slice(dot).toLowerCase();
-            if (!SUPPORTED_EXTS.has(ext))
-                continue;
-            out.push(GLib.build_filenamev([folder, name]));
-        }
-    } finally {
-        dirHandle.close(null);
-    }
-    return out;
+            return dot >= 0 && SUPPORTED_EXTS.has(name.slice(dot).toLowerCase());
+        })
+        .map(name => GLib.build_filenamev([folder, name]));
 }
 
 // Fisher–Yates in place; cheap enough at any folder size we'd realistically
@@ -76,20 +55,6 @@ function _shuffle(arr) {
         [arr[i], arr[j]] = [arr[j], arr[i]];
     }
     return arr;
-}
-
-// GdkPixbuf reads enough of the file header to report intrinsic size without
-// fully decoding the image. Used so the orchestrator's resolution check can
-// reject undersized / portrait local images before they'd be applied.
-function _probeDims(path) {
-    try {
-        const [format, width, height] = GdkPixbuf.Pixbuf.get_file_info(path);
-        if (format && width && height)
-            return {width, height};
-    } catch (_e) {
-        // unreadable / unsupported; orchestrator will skip on missing dims
-    }
-    return null;
 }
 
 function _thumbCacheDir() {
@@ -111,43 +76,30 @@ function _thumbKey(srcPath) {
     return checksum.get_string();
 }
 
-function _mtimeOrZero(path) {
-    try {
-        const info = Gio.File.new_for_path(path).query_info(
-            'time::modified',
-            Gio.FileQueryInfoFlags.NONE,
-            null
-        );
-        return info.get_modification_date_time()?.to_unix() ?? 0;
-    } catch (_e) {
-        return 0;
-    }
-}
-
 // Generate (or reuse) a small JPEG thumbnail for the archive grid. Returns
 // the source path on any failure so the grid still has something to render.
-function _ensureThumbnail(srcPath) {
+async function _ensureThumbnail(srcPath, cancellable) {
     const cacheDir = _thumbCacheDir();
     const thumbPath = GLib.build_filenamev([cacheDir, `${_thumbKey(srcPath)}.jpg`]);
-    const srcMtime = _mtimeOrZero(srcPath);
-    const thumbMtime = _mtimeOrZero(thumbPath);
+    const srcMtime = await modifiedTime(srcPath, cancellable);
+    const thumbMtime = await modifiedTime(thumbPath, cancellable);
     if (thumbMtime && thumbMtime >= srcMtime)
         return thumbPath;
     try {
-        const pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-            srcPath, THUMB_WIDTH, THUMB_HEIGHT, true);
-        pix.savev(thumbPath, 'jpeg', ['quality'], ['85']);
+        const pix = await loadScaled(srcPath, THUMB_WIDTH, THUMB_HEIGHT, cancellable);
+        await saveJpeg(pix, thumbPath, cancellable);
         return thumbPath;
     } catch (e) {
+        cancellable?.set_error_if_cancelled();
         log(`[daily-canvas/local] thumb generation failed for ${srcPath}: ${e.message}`);
         return srcPath;
     }
 }
 
-export async function fetchAvailable({localFolder, count}) {
+export async function fetchAvailable({localFolder, count, signal}) {
     if (!localFolder)
         return [];
-    const all = _enumeratePicturePaths(localFolder);
+    const all = await _enumeratePicturePaths(localFolder, signal);
     if (!all.length) {
         log(`[daily-canvas/local] no supported images found in ${localFolder}`);
         return [];
@@ -158,11 +110,12 @@ export async function fetchAvailable({localFolder, count}) {
     const picked = all.slice(0, target);
     const today = GLib.DateTime.new_now_local().format('%Y%m%d');
 
-    return picked.map(path => {
-        const dims = _probeDims(path);
+    const entries = [];
+    for (const path of picked) {
+        const dims = await imageDimensions(path, signal);
         const fileName = path.split('/').pop();
-        const thumbPath = _ensureThumbnail(path);
-        return makeEntry({
+        const thumbPath = await _ensureThumbnail(path, signal);
+        entries.push(makeEntry({
             source: id,
             sourceId: fileName,
             startdate: today,
@@ -181,6 +134,7 @@ export async function fetchAvailable({localFolder, count}) {
             // and never copied into the daily-canvas download dir.
             path,
             thumbPath,
-        });
-    });
+        }));
+    }
+    return entries;
 }

@@ -32,7 +32,7 @@ export function resolutionDims(resolutionId) {
 // Reject entries that are smaller than the user's chosen resolution OR whose
 // aspect ratio differs from the chosen aspect by more than ASPECT_TOLERANCE.
 // Entries with unknown intrinsic dimensions return `true` (deferred check) —
-// the orchestrator MUST verify dims on download via probeJpegDimensions.
+// the orchestrator MUST verify dims on download via imageDimensions.
 export function matchesResolution(entry, targetW, targetH) {
     if (!entry.width || !entry.height)
         return true;
@@ -49,7 +49,7 @@ export function matchesResolution(entry, targetW, targetH) {
 export function makeEntry({
     source, sourceId, fetchedAt, startdate,
     title, attribution, attributionLink, licenseLabel,
-    url, thumbUrl, width, height, path, thumbPath,
+    url, thumbUrl, width, height, path, thumbPath, downloadLocation,
 }) {
     return {
         source,
@@ -66,6 +66,7 @@ export function makeEntry({
         height: height ?? 0,
         path: path ?? '',
         thumbPath: thumbPath ?? '',
+        downloadLocation: downloadLocation ?? '',
     };
 }
 
@@ -97,59 +98,4 @@ export async function fetchJson(session, url, cancellable, headers = {}) {
     const bytes = await sessionGet(session, message, cancellable);
     const decoder = new TextDecoder('utf-8');
     return JSON.parse(decoder.decode(bytes.get_data()));
-}
-
-// Inspect the leading bytes of a JPEG file to extract intrinsic dimensions
-// without loading the full image. Used post-download to verify entries from
-// providers that don't expose width/height in their metadata (APOD).
-//
-// Returns {width, height} or null on parse failure. Walks the JPEG segment
-// stream until it hits an SOF marker (0xC0–0xC3, 0xC5–0xC7, 0xC9–0xCB,
-// 0xCD–0xCF) which carries the dimensions in its payload.
-export function probeJpegDimensions(path) {
-    let bytes;
-    try {
-        const [ok, data] = GLib.file_get_contents(path);
-        if (!ok)
-            return null;
-        bytes = data;
-    } catch (_e) {
-        return null;
-    }
-    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8)
-        return null;
-
-    let i = 2;
-    while (i < bytes.length - 9) {
-        if (bytes[i] !== 0xff) {
-            i++;
-            continue;
-        }
-        // Skip 0xff fill bytes.
-        while (i < bytes.length && bytes[i] === 0xff)
-            i++;
-        if (i >= bytes.length)
-            return null;
-        const marker = bytes[i];
-        i++;
-        // Standalone markers (no payload).
-        if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7))
-            continue;
-        if (i + 1 >= bytes.length)
-            return null;
-        const segLen = (bytes[i] << 8) | bytes[i + 1];
-        // SOF0..SOF15, excluding DHT (0xc4), JPG (0xc8), DAC (0xcc).
-        const isSOF = (marker >= 0xc0 && marker <= 0xcf)
-            && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-        if (isSOF) {
-            // Payload: [Lf(2)][P(1)][Y(2)][X(2)][Nf(1)]...
-            if (i + 7 >= bytes.length)
-                return null;
-            const height = (bytes[i + 3] << 8) | bytes[i + 4];
-            const width = (bytes[i + 5] << 8) | bytes[i + 6];
-            return {width, height};
-        }
-        i += segLen;
-    }
-    return null;
 }
