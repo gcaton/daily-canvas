@@ -3,7 +3,7 @@
 A GNOME Shell extension that rotates a daily wallpaper across one or more curated photo sources you enable. Recent images from every enabled source are kept in a single local archive so you can switch between them, and the GNOME accent colour can be matched to the dominant hue of the current image.
 
 - **UUID:** `daily-canvas@gcaton.github.com`
-- **Shell version:** 50
+- **Shell version:** 51
 
 ## Sources
 

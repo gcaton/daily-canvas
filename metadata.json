@@ -2,7 +2,7 @@
     "uuid": "daily-canvas@gcaton.github.com",
     "name": "Daily Canvas",
     "description": "Rotates a daily wallpaper drawn from one or more curated photo sources you enable: Bing image-of-the-day, NASA APOD, Unsplash, Pexels, Wikimedia Commons Picture of the Day, and a folder of your own images. Sources requiring an API key prompt for it in preferences. Includes a local archive across all enabled sources, optional dark-mode and lock-screen sync, GNOME accent-colour matching, pinning, and per-image attribution. Network access required.",
-    "shell-version": ["50"],
+    "shell-version": ["51"],
     "settings-schema": "org.gnome.shell.extensions.daily-canvas",
     "gettext-domain": "daily-canvas",
     "url": "https://github.com/gcaton/gbw",
