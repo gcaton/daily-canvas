@@ -6,6 +6,6 @@
     "settings-schema": "org.gnome.shell.extensions.daily-canvas",
     "gettext-domain": "daily-canvas",
     "url": "https://github.com/gcaton/gbw",
-    "version": 1,
-    "version-name": "1.0.0"
+    "version": 2,
+    "version-name": "1.1.0"
 }
