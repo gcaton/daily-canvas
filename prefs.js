@@ -41,7 +41,7 @@ const MARKETS = [
 // runs in a separate process.
 const SOURCE_DEFS = [
     {id: 'bing',      name: 'Bing',                apiKeyKey: null,                 keyHelp: '', signupUrl: null},
-    {id: 'apod',      name: 'NASA APOD',           apiKeyKey: 'nasa-api-key',
+    {id: 'apod',      name: 'NASA APOD',           apiKeyKey: 'nasa-api-key', keyOptional: true,
         keyHelp: 'Optional. Without a key, falls back to DEMO_KEY (heavily rate-limited). Get a free key at https://api.nasa.gov.',
         signupUrl: 'https://api.nasa.gov'},
     {id: 'unsplash',  name: 'Unsplash',            apiKeyKey: 'unsplash-api-key',
@@ -95,7 +95,9 @@ export default class DailyCanvasPreferences extends ExtensionPreferences {
 
     _addSourceRow(group, settings, def, window) {
         let subtitle;
-        if (def.apiKeyKey)
+        if (def.keyOptional)
+            subtitle = _('Works without an API key, but is heavily rate-limited.');
+        else if (def.apiKeyKey)
             subtitle = _('Requires an API key (set below).');
         else if (def.folderKey)
             subtitle = _('Requires a local folder (set below).');

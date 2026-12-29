@@ -36,6 +36,12 @@ function _stripHtml(s) {
         .trim();
 }
 
+// Artwork titles carry Wikidata QuickStatements after the readable part, e.g.
+// `The Night Watch title QS:P1476,en:"…"label QS:Len,"…"`.
+function _stripQuickStatements(s) {
+    return s.replace(/\s*\b(?:title|label) QS:.*$/s, '');
+}
+
 async function _expandPotdTemplate(session, signal, isoDate) {
     const url = `${COMMONS_API}?action=expandtemplates&format=json&prop=wikitext&text=${encodeURIComponent(`{{Potd/${isoDate}}}`)}`;
     const data = await fetchJson(session, url, signal);
@@ -137,7 +143,7 @@ export async function fetchAvailable({resolution, count, session, signal}) {
         const meta = info.extmetadata ?? {};
         const artist = _stripHtml(meta.Artist?.value);
         const license = (meta.LicenseShortName?.value || '').trim();
-        const objectName = _stripHtml(meta.ObjectName?.value) || fileName;
+        const objectName = _stripQuickStatements(_stripHtml(meta.ObjectName?.value)) || fileName;
 
         // Wallpaper-sized URL: MediaWiki gives us a thumb at THUMB_WIDTH; we
         // synthesize the user-resolution variant from it. Falls back to the
