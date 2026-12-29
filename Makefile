@@ -5,7 +5,7 @@ SCHEMA := schemas/org.gnome.shell.extensions.daily-canvas.gschema.xml
 SOURCES_DIR := sources
 LIB_DIR := lib
 
-.PHONY: all schemas install reinstall uninstall enable disable logs pack
+.PHONY: all schemas install reinstall uninstall enable disable logs pack smoke
 
 all: schemas
 
@@ -44,3 +44,7 @@ pack: schemas
 		--extra-source=$(LIB_DIR) \
 		--schema=$(SCHEMA) \
 		.
+
+# Exercise the extension in an isolated headless gnome-shell.
+smoke: schemas
+	./tests/smoke.sh

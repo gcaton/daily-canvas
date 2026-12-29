@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-GNOME Shell extension (UUID `daily-canvas@gcaton.github.com`, targets `shell-version` 51) that rotates a daily wallpaper across one or more curated photo sources you enable: Bing image-of-the-day, NASA APOD, Unsplash, Pexels, Wikimedia Commons Picture of the Day, and a Local-folder source (random pick from a user-chosen directory). Pure GJS — no Node, no bundler, no test framework.
+GNOME Shell extension (UUID `daily-canvas@gcaton.github.com`, targets `shell-version` 51) that rotates a daily wallpaper across one or more curated photo sources you enable: Bing image-of-the-day, NASA APOD, Unsplash, Pexels, Wikimedia Commons Picture of the Day, and a Local-folder source (random pick from a user-chosen directory). Pure GJS — no Node, no bundler, no test framework (`make smoke` is a self-contained shell script plus a driver extension).
 
 ## Commit conventions
 
@@ -23,6 +23,7 @@ All workflows go through the `Makefile`; `justfile` only wraps the install+toggl
 - `make reinstall` — `uninstall` then `install`.
 - `make enable` / `make disable` — toggle via `gnome-extensions`.
 - `make logs` — tail `gnome-shell` from journalctl (use this to see `log()` / `logError()` output).
+- `make smoke` — run `tests/smoke.sh`: installs into a throwaway home and drives the extension in a headless gnome-shell on a private bus. Needs no network and always loads fresh modules, so it sidesteps the Wayland reload caveat below. Run it after any change to shell-side code.
 - `make pack` — produce a `.shell-extension.zip` for distribution.
 - `just update` — `make install` then disable+enable the extension. **Use this on Wayland** instead of restarting the shell, since `Alt+F2` → `r` only works on X11.
 
@@ -42,7 +43,8 @@ Two GJS entry points loaded by GNOME Shell, a per-source provider directory, and
 
 ### `lib/` — shell-side modules split out of the entry point
 - `lib/indicator.js` exports `Indicator`, a `PanelMenu.Button` registered via `GObject.registerClass`. It owns no state beyond UI; the extension pushes data in via `setMetadata` / `setArchive` / `setBusy` / `setHero` / `setPinned`, and user actions are forwarded to the extension object passed to its constructor. It also exports `ARCHIVE_PER_SOURCE`, which caps both the grid width and `refresh()`'s per-source fetch.
-- `lib/accent.js` exports `pickAccent(path)` — dominant-hue extraction for the accent-colour sync. Pure GdkPixbuf; imports no toolkit, so it stays safe for either process.
+- `lib/accent.js` exports `pickAccent(path, cancellable)` — dominant-hue extraction for the accent-colour sync. Imports no toolkit, so it stays safe for either process.
+- `lib/files.js` — async file and image helpers. Use these rather than synchronous Gio/GdkPixbuf calls: shell-side code shares the compositor's thread. After awaiting, re-check the cancellable before touching `this`, since `disable()` may have run.
 
 EGO review guidelines ask that the entry point stay small and that logic be split into modules; new shell-side subsystems belong here rather than in `extension.js`. **Any new file must be added to `make install` and `make pack` in the `Makefile`** — both copy an explicit list, so an unlisted module silently fails to import at enable time.
 
@@ -64,4 +66,4 @@ When adding a key: update the XML, run `make schemas`, then `just update`. The e
 - ES module syntax (`import ... from 'gi://...'`) is required — this is Shell 45+ style. Don't introduce CommonJS or `imports.gi.*` patterns.
 - `log()` / `logError()` are globals; output goes to the journal, viewable via `make logs`.
 - Filenames downloaded from any provider are sanitized through `_safeFilename` before being written; preserve that when adding new download paths to avoid path-injection from API responses. The filename includes the source id as a prefix so the disable-source purge can identify a file's origin from the path alone.
-- Resolution filtering must be applied uniformly across sources; a provider that doesn't return intrinsic dimensions must verify them on download (e.g. via JPEG header inspection) and reject post-hoc rather than skip the filter.
+- Resolution filtering must be applied uniformly across sources; a provider that doesn't return intrinsic dimensions must verify them on download (via `imageDimensions` in `lib/files.js`) and reject post-hoc rather than skip the filter.

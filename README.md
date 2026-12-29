@@ -45,6 +45,7 @@ All workflows go through the `Makefile`:
 | `make reinstall` | `uninstall` then `install` |
 | `make enable` / `make disable` | Toggle via `gnome-extensions` |
 | `make logs` | Tail `gnome-shell` from journalctl |
+| `make smoke` | Exercise the extension in an isolated headless gnome-shell (your session is untouched) |
 | `make pack` | Produce a `.shell-extension.zip` for distribution |
 
 After editing `prefs.js`, just close and reopen the prefs window. After editing `extension.js`, a source module, or the schema, run `just update`.

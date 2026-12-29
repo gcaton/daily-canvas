@@ -1,0 +1,6 @@
+{
+    "uuid": "daily-canvas-smoke@test",
+    "name": "Daily Canvas smoke test",
+    "description": "Drives Daily Canvas inside a throwaway headless shell.",
+    "shell-version": ["51"]
+}
