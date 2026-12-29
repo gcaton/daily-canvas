@@ -37,7 +37,7 @@ Two GJS entry points loaded by GNOME Shell, a per-source provider directory, and
 
 ### `extension.js` — shell-process code
 - Default export `DailyCanvasExtension extends Extension` with `enable()` / `disable()` lifecycle. `enable()` constructs the `Indicator`, registers timers, and instantiates a single `Soup.Session` plus `Gio.Cancellable`. `disable()` **must** tear all of these down — leaking a timer or session keeps code running after the extension is disabled and will get the extension flagged.
-- `refresh(force)` is source-agnostic: today's source is `enabled-sources[daily-cycle-cursor % len]`. Provider's `fetchAvailable` returns canonical `Entry` objects; `_matchesResolution` filters out portrait/under-spec entries; the archive cache is the union of recent fetches across all enabled sources, persisted as JSON in `archive-cache`.
+- `refresh(force)` is source-agnostic: `_selectTodaySources` picks one enabled non-Bing source at random each day (persisted in `today-other-source`); Bing, when enabled, is also fetched for the archive, and is the wallpaper only when it is the sole source. Provider's `fetchAvailable` returns canonical `Entry` objects; `_matchesResolution` filters out portrait/under-spec entries; the archive cache is the union of recent fetches across all enabled sources, persisted as JSON in `archive-cache`.
 - Wallpaper is applied by writing `picture-uri` (and optionally `picture-uri-dark`, `org.gnome.desktop.screensaver/picture-uri`) on a freshly constructed `Gio.Settings` — *not* on `this._settings`. The schema this extension owns and the desktop-background schema are different objects.
 - HTTP uses `Soup.Session.send_and_read_async` wrapped in promises. The session and cancellable are passed into provider modules so `disable()` actually cancels in-flight requests.
 
@@ -56,8 +56,8 @@ Runs in `gnome-shell-extension-prefs`, not the shell. It cannot import from `ext
 
 ### `schemas/org.gnome.shell.extensions.daily-canvas.gschema.xml`
 The contract between `extension.js`, `prefs.js`, and the source modules. Keys split into two groups:
-- **Configuration**: `enabled-sources` (as), `rotation-strategy`, `resolution` (enum), `bing-market`, `unsplash-api-key`, `pexels-api-key`, `nasa-api-key`, `local-folder`, `set-dark-wallpaper`, `set-lock-screen`, `set-accent-color`, `notify-on-new-image`, `download-folder`, `archive-days`.
-- **Persisted state**: `last-update-date` (the applied image's own date, YYYYMMDD), `last-refresh-date` (local day a refresh last applied a wallpaper), `last-refresh-startdate`, `daily-cycle-cursor`, `last-image-{source,source-id,path,title,attribution,attribution-link,license}`, `pinned`, `pinned-image-*` mirrors, `archive-cache` (JSON-encoded array of `Entry`), `cache-version`.
+- **Configuration**: `enabled-sources` (as), `resolution` (enum), `bing-market`, `unsplash-api-key`, `pexels-api-key`, `nasa-api-key`, `local-folder`, `set-dark-wallpaper`, `set-lock-screen`, `set-accent-color`, `notify-on-new-image`, `download-folder`, `archive-days`.
+- **Persisted state**: `last-update-date` (the applied image's own date, YYYYMMDD), `last-refresh-date` (local day a refresh last applied a wallpaper), `last-refresh-startdate`, `today-other-source`, `source-last-fetched`, `last-image-{source,source-id,path,title,attribution,attribution-link,license}`, `pinned`, `pinned-image-*` mirrors, `archive-cache` (JSON-encoded array of `Entry`), `cache-version`.
 
 When adding a key: update the XML, run `make schemas`, then `just update`. The extension caches a `Gio.Settings` reference on enable, so a schema change without reinstall will read stale schema info.
 

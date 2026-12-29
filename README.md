@@ -1,62 +1,79 @@
 # Daily Canvas
 
-A GNOME Shell extension that rotates a daily wallpaper across one or more curated photo sources you enable. Recent images from every enabled source are kept in a single local archive so you can switch between them, and the GNOME accent colour can be matched to the dominant hue of the current image.
+A GNOME Shell extension that gives you a fresh wallpaper every day, from photo sources you choose or a folder of your own images.
 
-- **UUID:** `daily-canvas@gcaton.github.com`
-- **Shell version:** 51
-
-## Sources
-
-| Source | Needs API key? | Where to get one |
-|---|---|---|
-| Bing image of the day | no | — |
-| NASA APOD | optional | <https://api.nasa.gov> (falls back to `DEMO_KEY`) |
-| Unsplash | yes | <https://unsplash.com/developers> |
-| Pexels | yes | <https://www.pexels.com/api/> |
-| Wikimedia Commons Picture of the Day | no | — |
-
-Toggle any combination on. Every day the rotation moves to the next enabled source. Disabling a source removes its previously-downloaded images from the archive (and from disk).
+![The Daily Canvas panel menu, showing the current wallpaper, its credit, and recent images](docs/menu.jpg)
 
 ## Features
 
-- Daily rotation across enabled sources (round-robin)
-- Configurable image resolution, applied as a filter — entries that don't match are skipped
-- Optional dark-mode wallpaper and lock-screen sync
-- GNOME accent-colour matching from the dominant hue
-- Pinning, "Skip to next image", and a per-source attribution link in the panel menu
+- **Daily wallpaper** from any mix of six sources
+- **Recent images** in the panel menu: click one to apply it, right-click to pin it
+- **Credit where it's due:** title, photographer and licence for each image, with a link to its page
+- **Accent colour** matched to the wallpaper (optional)
+- **Dark style and lock screen** kept in sync (optional)
+- **Resolution filter** that skips images too small or the wrong shape for your screen
+- **Save a copy** of any wallpaper to your Pictures folder
 
-## Install from source
+## Sources
+
+| Source | API key | Notes |
+|---|---|---|
+| Bing image of the day | not needed | On by default; the image varies by region |
+| Wikimedia Commons Picture of the Day | not needed | |
+| NASA Astronomy Picture of the Day | optional | Heavily rate-limited without a [free key](https://api.nasa.gov) |
+| Unsplash | required | [Get a free key](https://unsplash.com/developers) |
+| Pexels | required | [Get a free key](https://www.pexels.com/api/) |
+| Local folder | not needed | Random picks from a folder you choose |
+
+Each day, one enabled source other than Bing is picked at random to supply the wallpaper. Bing's image is added to the menu too, and becomes the wallpaper when Bing is the only source enabled.
+
+Turning a source off deletes the images downloaded from it. Your own files in a local folder are never changed or deleted.
+
+<img src="docs/preferences.png" alt="The Sources page of the preferences window" width="520">
+
+## Install
+
+You need GNOME Shell 51, `git`, `make` and `glib-compile-schemas` (on Fedora: `sudo dnf install git make glib2-devel`).
 
 ```sh
-make install   # copies files + compiled schemas to ~/.local/share/gnome-shell/extensions/
+git clone https://github.com/gcaton/daily-canvas.git
+cd daily-canvas
+make install
+```
+
+Log out and back in so GNOME finds the extension, then turn it on:
+
+```sh
 make enable
 ```
 
-On Wayland, use `just update` after editing `extension.js` or the schema — it reinstalls and toggles the extension, since `Alt+F2` → `r` only works on X11.
+To update, run `git pull && make install`, then log out and back in. To remove it, run `make uninstall`.
+
+## Privacy
+
+Daily Canvas contacts only the sources you enable, and collects nothing. API keys are stored unencrypted in your GNOME settings, like other extension preferences. Images are saved in `~/.local/share/backgrounds/daily-canvas` unless you pick another folder.
 
 ## Development
 
-All workflows go through the `Makefile`:
-
 | Command | Purpose |
 |---|---|
-| `make` / `make schemas` | Compile `schemas/gschemas.compiled` (required after schema changes) |
-| `make install` | Install to `~/.local/share/gnome-shell/extensions/$(UUID)/` |
-| `make reinstall` | `uninstall` then `install` |
-| `make enable` / `make disable` | Toggle via `gnome-extensions` |
-| `make logs` | Tail `gnome-shell` from journalctl |
-| `make smoke` | Exercise the extension in an isolated headless gnome-shell (your session is untouched) |
-| `make pack` | Produce a `.shell-extension.zip` for distribution |
+| `make smoke` | Test the extension in an isolated headless GNOME Shell; your session is untouched |
+| `make install` | Install for the current user |
+| `make logs` | Follow GNOME Shell's log |
+| `make pack` | Build a `.shell-extension.zip` |
+| `just update` | Reinstall, then turn the extension off and on |
 
-After editing `prefs.js`, just close and reopen the prefs window. After editing `extension.js`, a source module, or the schema, run `just update`.
+On Wayland, GNOME Shell may keep running the old code until you log out, even after `just update`. `make smoke` always tests the current code. Changes to `prefs.js` only need the preferences window reopened.
 
-## Architecture
-
-- **`extension.js`** — shell-process code. Owns the panel `Indicator`, refresh timers, a single `Soup.Session`, and a `Gio.Cancellable`. All resources are torn down in `disable()`.
-- **`sources/`** — one module per provider, each exporting a uniform `fetchAvailable()` interface. `extension.js` is source-agnostic; rotation walks `enabled-sources`.
-- **`prefs.js`** — runs in a separate process (`gnome-shell-extension-prefs`). Communicates with the shell side **only** through GSettings keys.
-- **`schemas/org.gnome.shell.extensions.daily-canvas.gschema.xml`** — the contract between the two. Holds configuration (enabled sources, resolution, API keys, etc.) and persisted state (last update, archive cache JSON, pinned image).
+| Path | Contents |
+|---|---|
+| `extension.js` | Entry point: scheduling, downloads, applying wallpapers |
+| `lib/` | Panel menu, accent-colour matching, async file helpers |
+| `sources/` | One module per photo source |
+| `prefs.js` | Preferences window, which runs in its own process |
+| `schemas/` | Settings shared between the two |
+| `tests/` | The smoke test |
 
 ## License
 
-See repository for details.
+[GPL-2.0-or-later](LICENSE). Wallpapers belong to their photographers and publishers; check an image's licence before reusing it. Photos in the screenshots are credited in [docs/CREDITS.md](docs/CREDITS.md).
